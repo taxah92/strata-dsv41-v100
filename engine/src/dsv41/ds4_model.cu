@@ -1169,18 +1169,24 @@ public:
     static constexpr bool kAvailable = true;
     ~WindowGraphs() {   // (a layer failed while recording, or the model goes)
         abandon();
+        if (dev_id >= 0) (void) cudaSetDevice(dev_id);
         for (auto& [key, v] : made)
             for (Made& m : v) cudaGraphExecDestroy(m.exec);
     }
-    // recording starts before these layers: short segments first, the GPU has nothing to run until the first is submitted
-    static bool cut(int il) { return il == 0 || il == 1 || il == 4 || il == 10 || il == 20; }
+    // recording starts before these layers (relative to the device's first layer): short segments first so the GPU starts
+    // running immediately after embed or inter-GPU handoff while the host records the remaining layers
+    static bool cut(int il) { return cut_rel(il); }
+    static bool cut_rel(int rel_il) { return rel_il == 0 || rel_il == 1 || rel_il == 4 || rel_il == 10 || rel_il == 20; }
+    bool is_broken() const { return broken; }
     // the first window of a size runs without graphs: what the kernels allocate on first use must not be recorded
     bool warm(int T) {
         if (!broken && seen.insert(T).second) return false;
         return !broken;
     }
-    bool begin(cudaStream_t s, std::string& err) {
+    bool begin(int dev, cudaStream_t s, std::string& err) {
+        dev_id = dev;
         st = s;
+        if (!ok(cudaSetDevice(dev_id), "set_device", err)) return false;
         if (!ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed), "begin", err)) return false;
         recording = true;
         return true;
@@ -1188,6 +1194,7 @@ public:
     bool submit(int T, int seg, std::string& err) {
         cudaGraph_t g = nullptr;
         recording = false;
+        if (dev_id >= 0 && !ok(cudaSetDevice(dev_id), "set_device", err)) return false;
         const bool done = ok(cudaStreamEndCapture(st, &g), "capture", err) && launch(g, made[{T, seg}], err);
         if (g != nullptr) cudaGraphDestroy(g);
         return done;
@@ -1197,6 +1204,7 @@ public:
         cudaGraph_t g = nullptr;
         recording = false;
         broken = true;
+        if (dev_id >= 0) (void) cudaSetDevice(dev_id);
         if (cudaStreamEndCapture(st, &g) == cudaSuccess && g != nullptr) cudaGraphDestroy(g);
         (void) cudaGetLastError();
     }
@@ -1210,6 +1218,7 @@ private:
     static constexpr size_t kKeep = 12;   // executables a (window size, segment) keeps, the least recently used replaced
     std::map<std::pair<int, int>, std::vector<Made>> made;
     std::set<int> seen;
+    int dev_id = -1;
     cudaStream_t st = nullptr;
     uint64_t tick = 0;
     bool recording = false, broken = false;
@@ -1258,8 +1267,10 @@ private:
 struct WindowGraphs {
     static constexpr bool kAvailable = false;
     static bool cut(int) { return false; }
+    static bool cut_rel(int) { return false; }
+    bool is_broken() const { return true; }
     bool warm(int) { return false; }
-    bool begin(cudaStream_t, std::string&) { return false; }
+    bool begin(int, cudaStream_t, std::string&) { return false; }
     bool submit(int, int, std::string&) { return false; }
     void abandon() {}
 };
@@ -15690,15 +15701,41 @@ struct Model::Impl {
         std::fprintf(stderr, "DBG hmax %s T=%d max=%.4g nonfinite=%zu h0=%g\n", tag, T, mx, nf, hp[0]);
     }
     // --decode-graphs: whether this window goes by graphs (not where a layer's experts are streamed or staged, nor under the
-    // profiler's and the dumps' own stream work)
-    WindowGraphs win_graphs;
+    // profiler's and the dumps' own stream work). Supports single-GPU and pure layer-split multi-GPU (per-device WindowGraphs,
+    // kill-switch STRATA_DS4_MGPU_GRAPHS=0).
+    static constexpr int kMaxGraphDevs = 16;
+    WindowGraphs win_graphs[kMaxGraphDevs];
+    struct PendingRepl {
+        int from = -1;
+        int to = -1;
+        const uint8_t* stage = nullptr;
+        uint8_t* dst = nullptr;
+        size_t bytes = 0;
+    };
+    std::vector<PendingRepl> pending_repl;
+    bool graph_recording_now = false;
+
+    static bool mgpu_graphs_enabled() {
+        static const bool on = [] {
+            const char* e = std::getenv("STRATA_DS4_MGPU_GRAPHS");
+            return e == nullptr ? true : (std::atoi(e) != 0);
+        }();
+        return on;
+    }
+
     bool graph_window(int T) {
-        return WindowGraphs::kAvailable && o.decode_graphs && devs.size() == 1 && peer_devs.empty() && wplan.async && wplan.nrow == 0 && zc_stage_buf == nullptr &&
+        if (!WindowGraphs::kAvailable || !o.decode_graphs || devs.empty() || (int) devs.size() > kMaxGraphDevs) return false;
+        if (devs.size() > 1 && !mgpu_graphs_enabled()) return false;
+        if (!peer_devs.empty() || !wplan.async || wplan.nrow != 0 || zc_stage_buf != nullptr) return false;
+        if (!std::all_of(groups.begin(), groups.end(), [](const Group& gr) { return gr.mem.size() == 1; })) return false;
 #if DS4_HAS_SM120_WAVE2
-               overlap_runner == nullptr &&
+        if (overlap_runner != nullptr) return false;
 #endif
-               !prof_on && dump_h == nullptr && dump_l == nullptr && dump_s == nullptr &&
-               std::all_of(ln_layer.begin(), ln_layer.end(), [](int c) { return c < 0; }) && win_graphs.warm(T);
+        if (prof_on || dump_h != nullptr || dump_l != nullptr || dump_s != nullptr) return false;
+        if (!std::all_of(ln_layer.begin(), ln_layer.end(), [](int c) { return c < 0; })) return false;
+        for (size_t di = 0; di < devs.size(); ++di)
+            if (win_graphs[di].is_broken()) return false;
+        return win_graphs[0].warm(T);
     }
     bool forward_serial(int64_t p0, int T, std::string& err) {
         const int D = g.dim, H = g.hc;
@@ -15722,19 +15759,43 @@ struct Model::Impl {
         std::vector<float> dump;
         if (dump_h != nullptr) dump.resize((size_t) T * g.nl * H * D);
         const bool graphs = graph_window(T);
-        struct Abandon {   // (an error below: the capture ends with it)
-            WindowGraphs& w;
-            ~Abandon() { w.abandon(); }
-        } abandon{win_graphs};
-        if (graphs && ev_seed != nullptr) CK(cudaStreamWaitEvent(devs[(size_t) cur].st, ev_seed, 0));   // (the taps' wait)
+        pending_repl.clear();
+        graph_recording_now = false;
+        struct Abandon {   // (an error below: the capture ends with it on every device)
+            WindowGraphs* w;
+            size_t n;
+            bool& rec;
+            std::vector<PendingRepl>& pr;
+            ~Abandon() {
+                for (size_t i = 0; i < n; ++i) w[i].abandon();
+                rec = false;
+                pr.clear();
+            }
+        } abandon{win_graphs, devs.size(), graph_recording_now, pending_repl};
+        if (graphs && ev_seed != nullptr) {   // (the taps' wait on every device that owns a DSpark tap layer)
+            bool waited[kMaxGraphDevs] = {};
+            for (int tl : g.d_targets) {
+                if (tl < 0 || tl >= g.nl) continue;
+                const int di = L[(size_t) tl].dev;
+                if (di >= 0 && di < (int) devs.size() && !waited[di]) {
+                    waited[di] = true;
+                    cudaSetDevice(devs[(size_t) di].id);
+                    CK(cudaStreamWaitEvent(devs[(size_t) di].st, ev_seed, 0));
+                }
+            }
+            cudaSetDevice(devs[(size_t) cur].id);
+        }
         int seg = 0;
+        int dev_start_il = 0;
+        bool cur_recording = false;
         for (int il = 0; il < g.nl; ++il) {
             Layer& l = L[(size_t) il];
-            if (graphs && WindowGraphs::cut(il)) {
-                if (il > 0 && !win_graphs.submit(T, seg++, err)) return false;
-                if (!win_graphs.begin(devs[(size_t) cur].st, err)) return false;
-            }
             if (l.dev != cur) {
+                if (graphs && cur_recording) {
+                    graph_recording_now = false;
+                    cur_recording = false;
+                    if (!win_graphs[(size_t) cur].submit(T, seg++, err)) return false;
+                }
                 Dev& a = devs[(size_t) cur];
                 Dev& b = devs[(size_t) l.dev];
                 cudaSetDevice(a.id);
@@ -15752,7 +15813,40 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(b.pre, bb + nh, np, cudaMemcpyHostToDevice, b.st));
                 CK(cudaMemcpyAsync(b.topk, bb + nh + np, nk, cudaMemcpyHostToDevice, b.st));
                 CK(cudaMemcpyAsync(b.cand, bb + nh + np + nk, nc, cudaMemcpyHostToDevice, b.st));
+                if (!pending_repl.empty()) {
+                    size_t keep = 0;
+                    for (size_t i = 0; i < pending_repl.size(); ++i) {
+                        const PendingRepl& pr = pending_repl[i];
+                        if (pr.from == cur) {
+                            Dev& td = devs[(size_t) pr.to];
+                            cudaSetDevice(td.id);
+                            if (pr.to != l.dev) CK(cudaStreamWaitEvent(td.st, a.ev_out, 0));
+                            CK(cudaMemcpyAsync(pr.dst, pr.stage, pr.bytes, cudaMemcpyHostToDevice, td.st));
+                        } else {
+                            pending_repl[keep++] = pr;
+                        }
+                    }
+                    pending_repl.resize(keep);
+                    cudaSetDevice(b.id);
+                }
                 cur = l.dev;
+                dev_start_il = il;
+                seg = 0;
+                if (graphs) {
+                    if (!win_graphs[(size_t) cur].begin(b.id, b.st, err)) return false;
+                    cur_recording = true;
+                    graph_recording_now = true;
+                }
+            } else if (graphs && WindowGraphs::cut_rel(il - dev_start_il)) {
+                if (cur_recording) {
+                    graph_recording_now = false;
+                    cur_recording = false;
+                    if (!win_graphs[(size_t) cur].submit(T, seg++, err)) return false;
+                }
+                Dev& cd = devs[(size_t) cur];
+                if (!win_graphs[(size_t) cur].begin(cd.id, cd.st, err)) return false;
+                cur_recording = true;
+                graph_recording_now = true;
             }
             if (!tap(devs[(size_t) l.dev], il, T, err, !graphs)) return false;
             if (il == 0 && ds4_dbg("DS4_DBG_EMB")) dbg_h("after tap", devs[(size_t) l.dev], T);
@@ -15773,7 +15867,13 @@ struct Model::Impl {
             err = "the head is not on the last layer's GPU";
             return false;
         }
-        return head_rows_dev(head_dev, T, err) && (!graphs || win_graphs.submit(T, seg, err));
+        if (!head_rows_dev(head_dev, T, err)) return false;
+        if (graphs && cur_recording) {
+            graph_recording_now = false;
+            cur_recording = false;
+            if (!win_graphs[(size_t) cur].submit(T, seg, err)) return false;
+        }
+        return true;
     }
 
     // threads: each device's thread enqueues its layers (a group's members each their share) at once, the
@@ -15888,6 +15988,15 @@ struct Model::Impl {
         if (!any) return true;
         Dev& d = devs[(size_t) from];
         CK(cudaMemcpyAsync(stage, src, bytes, cudaMemcpyDeviceToHost, d.st));
+        if (graph_recording_now) {
+            // Defer cross-device H2D until after this device's graph segment submits (at device switch),
+            // because recording an event on a capturing stream and waiting on another device's stream is illegal.
+            for (size_t od = 0; od < devs.size(); ++od) {
+                if (copies[od] == nullptr || (int) od == from) continue;
+                pending_repl.push_back({from, (int) od, stage, copies[od] + at, bytes});
+            }
+            return true;
+        }
         CK(cudaEventRecord(ev, d.st));
         for (size_t od = 0; od < devs.size(); ++od) {
             if (copies[od] == nullptr || (int) od == from) continue;
