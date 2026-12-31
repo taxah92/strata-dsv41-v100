@@ -123,10 +123,12 @@ __device__ __forceinline__ int2 tab16(uint32_t q4, const uint32_t* t) {   // vec
 }
 // iq1s_grid_gpu's 8 values in 4 bytes, 4 bits each (low nibbles: values 0..3, high: 4..7; 0 is -1, 2 is +1) -> the 4
 // values as int8 codes 8 (n - 1) + 1, or - 1 when the group's delta is negative: ggml's weight dl ((n - 1) +- 0.125), whose
-// dl (2 sc + 1) / 8 is this kernel's per-sub-block scale, is then d * (s0 lo + s1 hi) exactly
+// dl (2 sc + 1) / 8 is this kernel's per-sub-block scale, is then d * (s0 lo + s1 hi) exactly.
+// Carry-free SWAR avoids Volta-emulated __vsub4: every byte of n*8 <= 120, so (n*8 + (0x80 - c)) <= 241 never carries
+// across bytes and XORing with 0x80808080u yields exact signed int8 two's-complement (n*8 - c) mod 256.
 __device__ __forceinline__ uint32_t iq1_codes(uint32_t n, bool neg) {
-    const uint32_t c = (uint32_t) __vsub4((int) (n * 8u), 0x07070707);   // (n * 8 - 7) in each byte: no carry (n <= 15)
-    return neg ? (uint32_t) __vsub4((int) c, 0x02020202) : c;
+    const uint32_t k_add = neg ? 0x77777777u : 0x79797979u;   // 0x80 - 9 (neg) or 0x80 - 7 (pos)
+    return ((n * 8u) + k_add) ^ 0x80808080u;
 }
 // IQ1_M has no d field: its F16 scale is the top nibbles of its four u16 scales (ggml's dequantize_row_iq1_m)
 __device__ __forceinline__ uint16_t iq1m_d(const uint8_t* b) {
@@ -265,14 +267,14 @@ __device__ __forceinline__ void decode_b(const uint8_t* __restrict__ b, int ib, 
         s.s0 = s.s1 = ls - 32;
         s.d = h2f(b);
     } else if constexpr (T == kIQ1_S) {   // d, qs[32] (4 a 32-value sub-block), qh[8] u16: 11-bit grid, 3-bit scale, delta
-        const uint8_t* qs = b + 2;
-        const uint16_t qh = ((const uint16_t*) (b + 34))[ib];
-        const bool neg = (qh & 0x8000u) != 0;
+        const uint32_t qsw = ld2(b + 2 + 4 * ib);
+        const uint32_t qh = ((const uint16_t*) (b + 34))[ib];
+        const uint32_t k_add = (qh & 0x8000u) ? 0x77777777u : 0x79797979u;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            const uint32_t g = tab[qs[4 * ib + l] | (((qh >> (3 * l)) & 7u) << 8)];
-            s.q[2 * l] = (int) iq1_codes(g & 0x0F0F0F0Fu, neg);
-            s.q[2 * l + 1] = (int) iq1_codes((g >> 4) & 0x0F0F0F0Fu, neg);
+            const uint32_t g = tab[((qsw >> (8 * l)) & 255u) | (((qh >> (3 * l)) & 7u) << 8)];
+            s.q[2 * l] = (int) ((((g & 0x0F0F0F0Fu) * 8u) + k_add) ^ 0x80808080u);
+            s.q[2 * l + 1] = (int) (((((g >> 4) & 0x0F0F0F0Fu) * 8u) + k_add) ^ 0x80808080u);
         }
         s.s0 = s.s1 = 2 * (int) ((qh >> 12) & 7u) + 1;
         s.d = h2f(b) * 0.125f;
@@ -333,7 +335,8 @@ __device__ __forceinline__ void decode_b(const uint8_t* __restrict__ b, int ib, 
 #pragma unroll
         for (int t = 0; t < 8; ++t) {
             const uint32_t x = ((ld2(ql + 4 * t) >> sh) & 0x0f0f0f0fu) | (((ld2(qh + 4 * t) >> (2 * quarter)) & 0x03030303u) << 4);
-            s.q[t] = (int) __vsub4(x, 0x20202020u);
+            // x has 6-bit unsigned values [0..63] per byte: (x + 0x60) <= 0x9F never carries; XOR 0x80 gives exact int8 (x - 32).
+            s.q[t] = (int) ((x + 0x60606060u) ^ 0x80808080u);
         }
         const int8_t* scl = (const int8_t*) (b + 192) + 8 * h + 2 * quarter;
         s.s0 = scl[0];
@@ -680,24 +683,25 @@ constexpr int kGuRW = 1, kDnRW = 2;   // rows a warp: gate / up (n_embd 5120: 10
 
 // grid (n_ff / (8 RW), groups): RW rows of the gate and of the up a warp, NE of the group's entries a pass (each
 // sub-block decoded once for them) -> h = the clamped swiglu
-template <int T, int NE, int RW = kGuRW>
+template <int T, int NE, int RW = kGuRW, bool F = true>
 __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int groups) {
     constexpr int LPR = 32 / RW;
     constexpr int kBPS = kSB<T>, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
     static_assert(LPR % kBPS == 0, "a lane keeps one sub-block position");
-    __shared__ __align__(16) uint32_t tab[kTabWords<T>];
+    constexpr bool kP = kTabWords<T, F> * 4 >= 8192;
+    __shared__ __align__(16) uint32_t tab[kTabWords<T, F>];
     __shared__ int es[NE], xr[NE];
     bool loaded = false;   // (the codebook once a block, when its first live item comes: a block of empty groups leaves at once)
     const int lane32 = threadIdx.x & 31;
     const size_t rb = row_bytes_t<T>(a.n_embd);
     const int nsb = a.n_embd / 32, nblk = nsb / kBPS;
     const int ntile = a.n_ff / (kWarps * RW);
-    for (int item = kPersist<T> ? blockIdx.x : 0; item < (kPersist<T> ? groups * ntile : 1); item += kPersist<T> ? gridDim.x : 1) {
-    const int grp = kPersist<T> ? item / ntile : blockIdx.y, tile = kPersist<T> ? item % ntile : blockIdx.x;
+    for (int item = kP ? blockIdx.x : 0; item < (kP ? groups * ntile : 1); item += kP ? gridDim.x : 1) {
+    const int grp = kP ? item / ntile : blockIdx.y, tile = kP ? item % ntile : blockIdx.x;
     const uint8_t* blob;
     int m0, m1;
     if (!group(a, grp, blob, m0, m1)) continue;   // (uniform)
-    if (!loaded) { load_tab_fast<T>(tab); loaded = true; }
+    if (!loaded) { load_tab_fast<T, F>(tab); loaded = true; }
     for (int mm = m0; mm < m1; mm += NE) {
         const int ne = min(NE, m1 - mm);
         __syncthreads();
@@ -719,8 +723,8 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
             for (int blk = blk0; blk < nblk; blk += kStep) {
                 const int kb = blk * kBPS + ib0;
                 Sub sg, su;
-                decode_fast_b<T>(g + (size_t) blk * Ty<T>::B, ib0, tab, sg);
-                decode_fast_b<T>(u + (size_t) blk * Ty<T>::B, ib0, tab, su);
+                decode_fast_b<T, F>(g + (size_t) blk * Ty<T>::B, ib0, tab, sg);
+                decode_fast_b<T, F>(u + (size_t) blk * Ty<T>::B, ib0, tab, su);
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
                     if (i < ne) {
@@ -743,23 +747,24 @@ __global__ void __launch_bounds__(kThreads) gate_up_kernel(const Args a, int gro
 }
 
 // grid (n_embd / (8 RW), groups): RW rows of the down a warp for NE entries a pass, against their int8 h -> part
-template <int T, int NE, int RW = kDnRW>
+template <int T, int NE, int RW = kDnRW, bool F = true>
 __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups) {
     constexpr int LPR = 32 / RW;
     constexpr int kBPS = kSB<T>, kStep = LPR / kBPS;   // sub-blocks a block; blocks a lane steps
     static_assert(LPR % kBPS == 0, "a lane keeps one sub-block position");
-    __shared__ __align__(16) uint32_t tab[kTabWords<T>];
+    constexpr bool kP = kTabWords<T, F> * 4 >= 8192;
+    __shared__ __align__(16) uint32_t tab[kTabWords<T, F>];
     __shared__ int es[NE];
     bool loaded = false;
     const int lane32 = threadIdx.x & 31;
     const int nsb = a.n_ff / 32, nblk = nsb / kBPS;
     const int ntile = a.n_embd / (kWarps * RW);
-    for (int item = kPersist<T> ? blockIdx.x : 0; item < (kPersist<T> ? groups * ntile : 1); item += kPersist<T> ? gridDim.x : 1) {
-    const int grp = kPersist<T> ? item / ntile : blockIdx.y, tile = kPersist<T> ? item % ntile : blockIdx.x;
+    for (int item = kP ? blockIdx.x : 0; item < (kP ? groups * ntile : 1); item += kP ? gridDim.x : 1) {
+    const int grp = kP ? item / ntile : blockIdx.y, tile = kP ? item % ntile : blockIdx.x;
     const uint8_t* blob;
     int m0, m1;
     if (!group(a, grp, blob, m0, m1)) continue;
-    if (!loaded) { load_tab_fast<T>(tab); loaded = true; }
+    if (!loaded) { load_tab_fast<T, F>(tab); loaded = true; }
     for (int mm = m0; mm < m1; mm += NE) {
         const int ne = min(NE, m1 - mm);
         __syncthreads();
@@ -775,7 +780,7 @@ __global__ void __launch_bounds__(kThreads) down_kernel(const Args a, int groups
             for (int blk = blk0; blk < nblk; blk += kStep) {
                 const int kb = blk * kBPS + ib0;
                 Sub sd;
-                decode_fast_b<T>(d + (size_t) blk * Ty<T>::B, ib0, tab, sd);
+                decode_fast_b<T, F>(d + (size_t) blk * Ty<T>::B, ib0, tab, sd);
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
                     if (i < ne) {
@@ -2955,13 +2960,13 @@ __global__ void __launch_bounds__(NW * 32, MIN_CTA) mv_iq1s_sub8_kernel(const Jo
                 const uint8_t* bpA = wA + (size_t) (blk0 + db) * 50;
                 const uint32_t qsA = ld2_ldg(bpA + 2 + 4 * ib);
                 const uint16_t qhA = ldg16(((const uint16_t*) (bpA + 34)) + ib);
-                const int adjA = (qhA & 0x8000u) ? 0x09090909 : 0x07070707;
+                const uint32_t kA = (qhA & 0x8000u) ? 0x77777777u : 0x79797979u;
                 int qA[8], qB[PAIR == 2 ? 8 : 1];
 #pragma unroll
                 for (int l = 0; l < 4; ++l) {
                     const uint32_t g = tab[((qsA >> (8 * l)) & 255u) | (((qhA >> (3 * l)) & 7u) << 8)];
-                    qA[2 * l] = __vsub4((int) ((g & 0x0f0f0f0fu) * 8u), adjA);
-                    qA[2 * l + 1] = __vsub4((int) (((g >> 4) & 0x0f0f0f0fu) * 8u), adjA);
+                    qA[2 * l] = (int) ((((g & 0x0f0f0f0fu) * 8u) + kA) ^ 0x80808080u);
+                    qA[2 * l + 1] = (int) (((((g >> 4) & 0x0f0f0f0fu) * 8u) + kA) ^ 0x80808080u);
                 }
                 const float dsA = __fmul_rn(h2f_ldg(bpA) * 0.125f, (float) (2 * (int) ((qhA >> 12) & 7u) + 1));
                 float dsB = 0.0f;
@@ -2969,12 +2974,12 @@ __global__ void __launch_bounds__(NW * 32, MIN_CTA) mv_iq1s_sub8_kernel(const Jo
                     const uint8_t* bpB = wB + (size_t) (blk0 + db) * 50;
                     const uint32_t qsB = ld2_ldg(bpB + 2 + 4 * ib);
                     const uint16_t qhB = ldg16(((const uint16_t*) (bpB + 34)) + ib);
-                    const int adjB = (qhB & 0x8000u) ? 0x09090909 : 0x07070707;
+                    const uint32_t kB = (qhB & 0x8000u) ? 0x77777777u : 0x79797979u;
 #pragma unroll
                     for (int l = 0; l < 4; ++l) {
                         const uint32_t g = tab[((qsB >> (8 * l)) & 255u) | (((qhB >> (3 * l)) & 7u) << 8)];
-                        qB[2 * l] = __vsub4((int) ((g & 0x0f0f0f0fu) * 8u), adjB);
-                        qB[2 * l + 1] = __vsub4((int) (((g >> 4) & 0x0f0f0f0fu) * 8u), adjB);
+                        qB[2 * l] = (int) ((((g & 0x0f0f0f0fu) * 8u) + kB) ^ 0x80808080u);
+                        qB[2 * l + 1] = (int) (((((g >> 4) & 0x0f0f0f0fu) * 8u) + kB) ^ 0x80808080u);
                     }
                     dsB = __fmul_rn(h2f_ldg(bpB) * 0.125f, (float) (2 * (int) ((qhB >> 12) & 7u) + 1));
                 }
@@ -3349,6 +3354,17 @@ bool tc_ok() {   // per-arch Tensor Core gate (sm_70+); STRATA_DS4_NO_TC=1 keeps
 
 // CUDA: a persistent grid (the resident blocks of the device, split over the groups), each block looping over row tiles with
 // its codebook loaded once; HIP keeps the full grid (one tile a block)
+// STRATA_DS4_IQ1S_V70 (Volta sm_70 occupancy fix for IQ1_S/IQ1_M decode):
+//   0 = baseline 32 KiB Fast<T> codebook with default 48 KiB SMEM carveout (1 CTA/SM on V100)
+//   1 = compact 8 KiB iq1s_grid_gpu codebook + carry-free SWAR iq1_codes (3-4 CTAs/SM, 4x less codebook load; default on sm_70)
+int iq1s_v70_mode() {
+    static const int mode = [] {
+        if (const char* e = std::getenv("STRATA_DS4_IQ1S_V70")) return std::atoi(e) != 0 ? 1 : 0;
+        return iq_arch_tune().sm == 70 ? 1 : 0;
+    }();
+    return mode;
+}
+
 template <auto Kernel>
 int resident_ctas() {   // (a static a kernel: the occupancy differs by the codebook's shared memory)
 #if defined(STRATA_USE_HIP) || defined(STRATA_METAL)
@@ -3379,6 +3395,12 @@ inline int items_grid(int items, int resident) { return std::max(1, std::min(ite
 template <int T, int NE>
 void launch_gu(const Args& a, int groups, cudaStream_t s) {
     const int tiles = a.n_ff / (kWarps * kGuRW);
+    if constexpr (T == kIQ1_S || T == kIQ1_M) {
+        if (iq1s_v70_mode() != 0) {
+            strata_ds4_launch((gate_up_kernel<T, NE, kGuRW, false>), items_grid<T>(groups * tiles, resident_ctas<gate_up_kernel<T, NE, kGuRW, false>>()), kThreads, 0, s, a, groups);
+            return;
+        }
+    }
     if constexpr (kPersist<T>)
         strata_ds4_launch(gate_up_kernel<T, NE>, items_grid<T>(groups * tiles, resident_ctas<gate_up_kernel<T, NE, kGuRW>>()), kThreads, 0, s, a, groups);
     else
@@ -3387,6 +3409,12 @@ void launch_gu(const Args& a, int groups, cudaStream_t s) {
 template <int T, int NE>
 void launch_dn(const Args& a, int groups, cudaStream_t s) {
     const int tiles = a.n_embd / (kWarps * kDnRW);
+    if constexpr (T == kIQ1_S || T == kIQ1_M) {
+        if (iq1s_v70_mode() != 0) {
+            strata_ds4_launch((down_kernel<T, NE, kDnRW, false>), items_grid<T>(groups * tiles, resident_ctas<down_kernel<T, NE, kDnRW, false>>()), kThreads, 0, s, a, groups);
+            return;
+        }
+    }
     if constexpr (kPersist<T>)
         strata_ds4_launch(down_kernel<T, NE>, items_grid<T>(groups * tiles, resident_ctas<down_kernel<T, NE, kDnRW>>()), kThreads, 0, s, a, groups);
     else
@@ -3587,8 +3615,8 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
             const dim3 g64((unsigned) ((max_n + 63) / 64), (unsigned) nj);
             if (max_c <= 1) strata_ds4_launch((mv_iq1s_sub8_kernel<1, 8, 4, 1, 40>), g32, 256, 0, s, J);
             else if (max_c <= 2) strata_ds4_launch((mv_iq1s_sub8_kernel<2, 8, 4, 2, 32>), g64, 256, 0, s, J);
-            else if (max_c <= 4) strata_ds4_launch((mv_iq1s_sub8_kernel<4, 8, 4, 2, 32>), g64, 256, 0, s, J);
-            else if (max_c <= 6) strata_ds4_launch((mv_iq1s_sub8_kernel<6, 8, 4, 2, 32>), g64, 256, 0, s, J);
+            else if (max_c <= 4) strata_ds4_launch((mv_iq1s_sub8_kernel<4, 8, 3, 2, 32>), g64, 256, 0, s, J);
+            else if (max_c <= 6) strata_ds4_launch((mv_iq1s_sub8_kernel<6, 8, 3, 2, 32>), g64, 256, 0, s, J);
             else if (max_c <= 8) strata_ds4_launch((mv_iq1s_sub8_kernel<8, 8, 3, 1, 32>), g32, 256, 0, s, J);
             else strata_ds4_launch((mv_iq1s_sub8_kernel<16, 8, 2, 1, 32>), g32, 256, 0, s, J);
             return;

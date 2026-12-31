@@ -2509,7 +2509,7 @@ bool device_cuda_sm80_plus() {
     }
     return c == 2;
 }
-bool device_cuda_discrete_sm80_plus() {
+bool device_cuda_discrete_sm70_plus() {
     static std::atomic<int> cache[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -2518,7 +2518,7 @@ bool device_cuda_discrete_sm80_plus() {
         int maj = 0, integrated = 1;
         const bool yes = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                          cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess &&
-                         maj >= 8 && integrated == 0;
+                         maj >= 7 && integrated == 0;
         c = yes ? 2 : 1;
         cache[dev].store(c, std::memory_order_relaxed);
     }
@@ -2532,7 +2532,7 @@ bool split_enabled() {
     }();
     if (env >= 0) return env != 0;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-    return !strata::ds4::defaults_026() && device_cuda_discrete_sm80_plus();
+    return !strata::ds4::defaults_026() && device_cuda_discrete_sm70_plus();
 #else
     return false;   // opt-in on HIP/Metal/integrated: no gain measured on 4x R9700 (21.8 vs 21.9 tok/s)
 #endif

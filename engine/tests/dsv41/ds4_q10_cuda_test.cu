@@ -692,6 +692,254 @@ void test_cuda_q5k_and_wmma() {
     cudaFree(d_y6); cudaFree(d_y1);
 }
 
+static const uint2 kHostIq1mCodes[4096] = {
+#include "ds4_iq1m_codes.inc"
+};
+
+void test_cuda_iq1s_iq1m_q6k() {
+    namespace iq = strata::ds4::gguf::iq;
+    namespace gg = strata::ds4::gguf;
+
+    std::mt19937 rng(20261231);
+    std::uniform_int_distribution<int> bdist(0, 255);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+
+    // 1. IQ1_S: mv (mv_iq1s_sub8_kernel NC=1/4/6/8), gate_up, down, set_gate_up, set_down vs kHostIq1mCodes FP64 ref
+    {
+        constexpr int D = 512, FF = 256, T = 6;
+        const size_t gu_rb = (size_t) (D / 256) * 50;
+        const size_t dn_rb = (size_t) (FF / 256) * 50;
+        auto make_iq1s = [&](int rows, int cols) {
+            const size_t rb = (size_t) (cols / 256) * 50;
+            std::vector<uint8_t> m((size_t) rows * rb);
+            for (int r = 0; r < rows; ++r)
+                for (int b = 0; b < cols / 256; ++b) {
+                    uint8_t* p = m.data() + (size_t) r * rb + (size_t) b * 50;
+                    const uint16_t dh = strata::kernels::f16_from_f32(fdist(rng) * 0.2f);
+                    std::memcpy(p, &dh, 2);
+                    for (int i = 2; i < 50; ++i) p[i] = (uint8_t) bdist(rng);
+                }
+            return m;
+        };
+        const auto h_w1 = make_iq1s(FF, D);
+        const auto h_w3 = make_iq1s(FF, D);
+        const auto h_w2 = make_iq1s(D, FF);
+
+        const size_t off_w1 = 0;
+        const size_t off_w3 = (h_w1.size() + 255u) & ~255u;
+        const size_t off_w2 = (off_w3 + h_w3.size() + 255u) & ~255u;
+        const size_t blob_bytes = (off_w2 + h_w2.size() + 255u) & ~255u;
+        std::vector<uint8_t> h_blob(blob_bytes, 0);
+        std::memcpy(h_blob.data() + off_w1, h_w1.data(), h_w1.size());
+        std::memcpy(h_blob.data() + off_w3, h_w3.data(), h_w3.size());
+        std::memcpy(h_blob.data() + off_w2, h_w2.data(), h_w2.size());
+
+        std::vector<float> h_x((size_t) T * D);
+        for (float& v : h_x) v = fdist(rng);
+
+        const int E_SLOTS = T * 8;
+        uint8_t* d_blob = nullptr;
+        float *d_x = nullptr, *d_mv6 = nullptr, *d_mv1 = nullptr, *d_hid = nullptr, *d_y = nullptr;
+        int8_t *d_xq = nullptr, *d_hq = nullptr;
+        float *d_xd = nullptr, *d_hd = nullptr;
+        unsigned long long* d_grp_ptr = nullptr;
+        int *d_grp_start = nullptr, *d_grp_ent = nullptr, *d_n_groups = nullptr;
+
+        CK(cudaMalloc(&d_blob, blob_bytes));
+        CK(cudaMalloc(&d_x, h_x.size() * 4));
+        CK(cudaMalloc(&d_xq, (size_t) T * D));
+        CK(cudaMalloc(&d_xd, (size_t) T * (D / 32) * 4));
+        CK(cudaMalloc(&d_mv6, (size_t) T * FF * 4));
+        CK(cudaMalloc(&d_mv1, (size_t) FF * 4));
+        CK(cudaMalloc(&d_hid, (size_t) E_SLOTS * FF * 4));
+        CK(cudaMalloc(&d_y, (size_t) E_SLOTS * D * 4));
+        CK(cudaMalloc(&d_hq, (size_t) E_SLOTS * FF));
+        CK(cudaMalloc(&d_hd, (size_t) E_SLOTS * (FF / 32) * 4));
+        CK(cudaMalloc(&d_grp_ptr, sizeof(unsigned long long)));
+        CK(cudaMalloc(&d_grp_start, 2 * sizeof(int)));
+        CK(cudaMalloc(&d_grp_ent, T * sizeof(int)));
+        CK(cudaMalloc(&d_n_groups, sizeof(int)));
+
+        CK(cudaMemcpy(d_blob, h_blob.data(), blob_bytes, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_x, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemset(d_hid, 0, (size_t) E_SLOTS * FF * 4));
+        CK(cudaMemset(d_y, 0, (size_t) E_SLOTS * D * 4));
+        gg::act_q8k(d_x, T, D, d_xq, d_xd, 0);
+
+        iq::MvJob j6{};
+        j6.w = d_blob + off_w1; j6.ld = gu_rb; j6.type = iq::kIQ1_S; j6.k = D; j6.n = FF; j6.ncol = T;
+        j6.xq = d_xq; j6.xd = d_xd; j6.y = d_mv6; j6.ycs = FF;
+        CHECK(iq::mv(&j6, 1, 0), "iq::mv(IQ1_S, NC=6) failed");
+        iq::MvJob j1 = j6; j1.ncol = 1; j1.y = d_mv1;
+        CHECK(iq::mv(&j1, 1, 0), "iq::mv(IQ1_S, NC=1) failed");
+
+        const unsigned long long h_gptr = reinterpret_cast<unsigned long long>(d_blob);
+        const int h_gstart[2] = {0, T};
+        int h_gent[T];
+        for (int t = 0; t < T; ++t) h_gent[t] = t << 3;
+        const int h_ngrp = 1;
+        CK(cudaMemcpy(d_grp_ptr, &h_gptr, sizeof(h_gptr), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_grp_start, h_gstart, sizeof(h_gstart), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_grp_ent, h_gent, sizeof(h_gent), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_n_groups, &h_ngrp, sizeof(h_ngrp), cudaMemcpyHostToDevice));
+
+        iq::Args a{};
+        a.grp_ptr = d_grp_ptr; a.grp_start = d_grp_start; a.grp_ent = d_grp_ent; a.n_groups = d_n_groups;
+        a.tr[0] = off_w1; a.tr[1] = off_w3; a.tr[2] = off_w2;
+        a.n_embd = D; a.n_ff = FF; a.limit = 7.0f;
+        a.xq = d_xq; a.xd = d_xd; a.hq = d_hq; a.hd = d_hd;
+        a.h = d_hid; a.part = d_y;
+        a.tg = iq::kIQ1_S; a.td = iq::kIQ1_S;
+
+        CHECK(iq::gate_up(a, 1, T, 0), "iq::gate_up(IQ1_S) failed");
+        gg::act_q8k(d_hid, E_SLOTS, FF, d_hq, d_hd, 0);
+        CHECK(iq::down(a, 1, T, 0), "iq::down(IQ1_S) failed");
+
+        std::vector<float> h_mv6((size_t) T * FF), h_mv1(FF), h_hid((size_t) E_SLOTS * FF), h_y((size_t) E_SLOTS * D);
+        std::vector<int8_t> h_xq((size_t) T * D), h_hq((size_t) E_SLOTS * FF);
+        std::vector<float> h_xd((size_t) T * (D / 32)), h_hd((size_t) E_SLOTS * (FF / 32));
+        CK(cudaMemcpy(h_mv6.data(), d_mv6, h_mv6.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(h_mv1.data(), d_mv1, h_mv1.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(h_hid.data(), d_hid, h_hid.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(h_y.data(), d_y, h_y.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(h_xq.data(), d_xq, h_xq.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(h_xd.data(), d_xd, h_xd.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(h_hq.data(), d_hq, h_hq.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(h_hd.data(), d_hd, h_hd.size() * 4, cudaMemcpyDeviceToHost));
+
+        auto ref_dot_iq1s = [](const uint8_t* w, const int8_t* q, const float* xd, int K) {
+            double acc = 0.0;
+            for (int b = 0; b < K / 256; ++b) {
+                const uint8_t* wb = w + (size_t) b * 50;
+                uint16_t dh;
+                std::memcpy(&dh, wb, 2);
+                const double d = (double) strata::kernels::f32_from_f16(dh) * 0.125;
+                for (int ib = 0; ib < 8; ++ib) {
+                    uint16_t qh;
+                    std::memcpy(&qh, wb + 34 + 2 * ib, 2);
+                    const uint32_t neg_bit = ((uint32_t) qh >> 4) & 0x800u;
+                    const double ds = d * (double) (2 * ((qh >> 12) & 7) + 1);
+                    int64_t isum = 0;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint32_t idx = neg_bit | wb[2 + 4 * ib + l] | (((uint32_t) (qh >> (3 * l)) & 7u) << 8);
+                        const uint2 c = kHostIq1mCodes[idx];
+                        for (int j = 0; j < 4; ++j)
+                            isum += (int64_t) (int8_t) ((c.x >> (8 * j)) & 0xffu) * (int64_t) q[b * 256 + ib * 32 + 8 * l + j];
+                        for (int j = 0; j < 4; ++j)
+                            isum += (int64_t) (int8_t) ((c.y >> (8 * j)) & 0xffu) * (int64_t) q[b * 256 + ib * 32 + 8 * l + 4 + j];
+                    }
+                    acc += ds * (double) xd[b * 8 + ib] * (double) isum;
+                }
+            }
+            return acc;
+        };
+
+        double mv_err = 0.0, gu_err = 0.0, dn_err = 0.0;
+        int bit_diffs = 0;
+        for (int r = 0; r < FF; ++r)
+            if (std::memcmp(&h_mv1[r], &h_mv6[r], 4) != 0) ++bit_diffs;
+        for (int t = 0; t < T; ++t) {
+            const int e = t << 3;
+            for (int r = 0; r < FF; ++r) {
+                const double g = ref_dot_iq1s(h_w1.data() + (size_t) r * gu_rb, h_xq.data() + (size_t) t * D,
+                                              h_xd.data() + (size_t) t * (D / 32), D);
+                const double u = ref_dot_iq1s(h_w3.data() + (size_t) r * gu_rb, h_xq.data() + (size_t) t * D,
+                                              h_xd.data() + (size_t) t * (D / 32), D);
+                mv_err = std::max(mv_err, std::abs((double) h_mv6[(size_t) t * FF + r] - g));
+                const double ggv = std::min(g, (double) a.limit);
+                const double uuv = std::max(-(double) a.limit, std::min((double) a.limit, u));
+                const double ref = (ggv / (1.0 + std::exp(-ggv))) * uuv;
+                gu_err = std::max(gu_err, std::abs((double) h_hid[(size_t) e * FF + r] - ref));
+            }
+            for (int r = 0; r < D; ++r) {
+                const double ref = ref_dot_iq1s(h_w2.data() + (size_t) r * dn_rb, h_hq.data() + (size_t) e * FF,
+                                                h_hd.data() + (size_t) e * (FF / 32), FF);
+                dn_err = std::max(dn_err, std::abs((double) h_y[(size_t) e * D + r] - ref));
+            }
+        }
+        CHECK(bit_diffs == 0, "CUDA IQ1_S mv NC=1 vs NC=6 bit_diffs=%d", bit_diffs);
+        CHECK(mv_err < 1e-3, "CUDA IQ1_S mv max_err=%g", mv_err);
+        CHECK(gu_err < 1e-3, "CUDA IQ1_S gate_up max_err=%g", gu_err);
+        CHECK(dn_err < 1e-3, "CUDA IQ1_S down max_err=%g", dn_err);
+        std::printf("  [GPU IQ1_S] mv=%.3e bit_diffs=%d gate_up=%.3e down=%.3e PASS\n",
+                    mv_err, bit_diffs, gu_err, dn_err);
+
+        cudaFree(d_blob); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_xd);
+        cudaFree(d_mv6); cudaFree(d_mv1); cudaFree(d_hid); cudaFree(d_y);
+        cudaFree(d_hq); cudaFree(d_hd); cudaFree(d_grp_ptr); cudaFree(d_grp_start);
+        cudaFree(d_grp_ent); cudaFree(d_n_groups);
+    }
+
+    // 2. Q6_K: mv NC=6 vs FP64 ref (verifies carry-free SWAR (x + 0x60606060u) ^ 0x80808080u)
+    {
+        constexpr int K = 512, N = 97, T = 6;
+        const size_t rb = (size_t) (K / 256) * 210;
+        const size_t ld = (rb + 15u) & ~15u;
+        std::vector<uint8_t> h_w((size_t) N * ld, 0);
+        for (int r = 0; r < N; ++r)
+            for (int b = 0; b < K / 256; ++b) {
+                uint8_t* p = h_w.data() + (size_t) r * ld + (size_t) b * 210;
+                for (int i = 0; i < 208; ++i) p[i] = (uint8_t) bdist(rng);
+                const uint16_t d = strata::kernels::f16_from_f32(fdist(rng) * 0.05f);
+                std::memcpy(p + 208, &d, 2);
+            }
+        std::vector<float> h_x((size_t) T * K);
+        for (float& v : h_x) v = fdist(rng);
+        uint8_t* d_w = nullptr;
+        float *d_x = nullptr, *d_xd = nullptr, *d_y6 = nullptr;
+        int8_t* d_xq = nullptr;
+        CK(cudaMalloc(&d_w, h_w.size()));
+        CK(cudaMalloc(&d_x, h_x.size() * 4));
+        CK(cudaMalloc(&d_xq, (size_t) T * K));
+        CK(cudaMalloc(&d_xd, (size_t) T * (K / 32) * 4));
+        CK(cudaMalloc(&d_y6, (size_t) T * N * 4));
+        CK(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_x, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice));
+        gg::act_q8k(d_x, T, K, d_xq, d_xd, 0);
+
+        iq::MvJob j6{};
+        j6.w = d_w; j6.ld = ld; j6.type = iq::kQ6_K; j6.k = K; j6.n = N; j6.ncol = T;
+        j6.xq = d_xq; j6.xd = d_xd; j6.y = d_y6; j6.ycs = N;
+        CHECK(iq::mv(&j6, 1, 0), "iq::mv(Q6_K, NC=6) failed");
+
+        std::vector<float> h_y6((size_t) T * N), h_xd((size_t) T * (K / 32));
+        std::vector<int8_t> h_xq((size_t) T * K);
+        CK(cudaMemcpy(h_y6.data(), d_y6, h_y6.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(h_xq.data(), d_xq, h_xq.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(h_xd.data(), d_xd, h_xd.size() * 4, cudaMemcpyDeviceToHost));
+
+        double q6_err = 0.0;
+        for (int t = 0; t < T; ++t) {
+            for (int r = 0; r < N; ++r) {
+                double acc = 0.0;
+                for (int b = 0; b < K / 256; ++b) {
+                    const uint8_t* p = h_w.data() + (size_t) r * ld + (size_t) b * 210;
+                    uint16_t d16;
+                    std::memcpy(&d16, p + 208, 2);
+                    const double d = (double) strata::kernels::f32_from_f16(d16);
+                    for (int ib = 0; ib < 8; ++ib) {
+                        const int h = ib >> 2, qtr = ib & 3;
+                        const uint8_t* ql = p + 64 * h + (qtr & 1 ? 32 : 0);
+                        const uint8_t* qh = p + 128 + 32 * h;
+                        const int sh = 4 * (qtr >> 1);
+                        const int8_t* scl = (const int8_t*) (p + 192) + 8 * h + 2 * qtr;
+                        const double xd = (double) h_xd[(size_t) t * (K / 32) + b * 8 + ib];
+                        for (int j = 0; j < 32; ++j) {
+                            const int q = (((ql[j] >> sh) & 15) | (((qh[j] >> (2 * qtr)) & 3) << 4)) - 32;
+                            const double sc = (double) (j < 16 ? scl[0] : scl[1]);
+                            acc += d * sc * xd * (double) q * (double) h_xq[(size_t) t * K + b * 256 + ib * 32 + j];
+                        }
+                    }
+                }
+                q6_err = std::max(q6_err, std::abs((double) h_y6[(size_t) t * N + r] - acc));
+            }
+        }
+        CHECK(q6_err < 1e-3, "CUDA Q6_K mv(NC=6) max_err=%g", q6_err);
+        std::printf("  [GPU Q6_K] mv6=%.3e PASS\n", q6_err);
+        cudaFree(d_w); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_xd); cudaFree(d_y6);
+    }
+}
+
 void bench_q10_1214() {
     namespace iq = strata::ds4::gguf::iq;
 
@@ -778,6 +1026,59 @@ void bench_q10_1214() {
             const double per_ms = ms / ITERS;
             const double bytes = (double) GROUPS * (2.0 * gu_bytes + dn_bytes);
             std::printf("  [Decode Q1_0 6-exp ne=%d] %.3f ms/layer (%.1f GB/s)\n", ne, per_ms, bytes / (per_ms * 1e6));
+        }
+
+        // Also benchmark IQ1_S 6-expert decode (26/40 down layers + 14/40 gate/up layers in 1214!)
+        {
+            const size_t iq_gu_rb = (size_t) (D / 256) * 50;
+            const size_t iq_dn_rb = (size_t) (FF / 256) * 50;
+            const size_t iq_gu_bytes = (size_t) FF * iq_gu_rb;
+            const size_t iq_dn_bytes = (size_t) D * iq_dn_rb;
+            const size_t iq_off1 = 0;
+            const size_t iq_off3 = (iq_gu_bytes + 255) & ~(size_t) 255;
+            const size_t iq_off2 = (iq_off3 + iq_gu_bytes + 255) & ~(size_t) 255;
+            const size_t iq_stride = (iq_off2 + iq_dn_bytes + 255) & ~(size_t) 255;
+            uint8_t* d_iqwb = nullptr;
+            CK(cudaMalloc(&d_iqwb, iq_stride * NEXP));
+            CK(cudaMemset(d_iqwb, 0x3c, iq_stride * NEXP));
+            std::vector<unsigned long long> h_iqptr(GROUPS);
+            for (int g = 0; g < GROUPS; ++g) h_iqptr[g] = (unsigned long long) (uintptr_t) (d_iqwb + (size_t) g * iq_stride);
+            CK(cudaMemcpy(d_grp_ptr, h_iqptr.data(), GROUPS * sizeof(unsigned long long), cudaMemcpyHostToDevice));
+            for (int ne : {1, 4, 6, 8}) {
+                std::vector<int> h_st(GROUPS + 1), h_ent(GROUPS * ne);
+                for (int g = 0; g <= GROUPS; ++g) h_st[g] = g * ne;
+                for (int g = 0; g < GROUPS; ++g)
+                    for (int t = 0; t < ne; ++t) h_ent[g * ne + t] = (t << 3) + g;
+                CK(cudaMemcpy(d_grp_start, h_st.data(), (GROUPS + 1) * sizeof(int), cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(d_grp_ent, h_ent.data(), GROUPS * ne * sizeof(int), cudaMemcpyHostToDevice));
+                iq::Args a{};
+                a.grp_ptr = d_grp_ptr; a.grp_start = d_grp_start; a.grp_ent = d_grp_ent; a.n_groups = d_n_groups;
+                a.tr[0] = iq_off1; a.tr[1] = iq_off3; a.tr[2] = iq_off2;
+                a.n_embd = D; a.n_ff = FF; a.limit = 7.0f;
+                a.xq = d_xq; a.xd = d_xd; a.hq = d_hq; a.hd = d_hd;
+                a.h = d_hid; a.part = d_part;
+                a.tg = iq::kIQ1_S; a.td = iq::kIQ1_S;
+                for (int i = 0; i < 5; ++i) { iq::gate_up(a, GROUPS, ne, nullptr); iq::down(a, GROUPS, ne, nullptr); }
+                CK(cudaDeviceSynchronize());
+                constexpr int ITERS = 40;
+                CK(cudaEventRecord(ev0));
+                for (int i = 0; i < ITERS; ++i) iq::gate_up(a, GROUPS, ne, nullptr);
+                CK(cudaEventRecord(ev1));
+                CK(cudaEventSynchronize(ev1));
+                float ms_gu = 0.0f;
+                CK(cudaEventElapsedTime(&ms_gu, ev0, ev1));
+                CK(cudaEventRecord(ev0));
+                for (int i = 0; i < ITERS; ++i) iq::down(a, GROUPS, ne, nullptr);
+                CK(cudaEventRecord(ev1));
+                CK(cudaEventSynchronize(ev1));
+                float ms_dn = 0.0f;
+                CK(cudaEventElapsedTime(&ms_dn, ev0, ev1));
+                const double gu_ms = ms_gu / ITERS, dn_ms = ms_dn / ITERS;
+                const double bytes = (double) GROUPS * (2.0 * iq_gu_bytes + iq_dn_bytes);
+                std::printf("  [Decode IQ1_S 6-exp ne=%d] gu=%.3f dn=%.3f tot=%.3f ms/layer (%.1f GB/s)\n",
+                            ne, gu_ms, dn_ms, gu_ms + dn_ms, bytes / ((gu_ms + dn_ms) * 1e6));
+            }
+            cudaFree(d_iqwb);
         }
         cudaEventDestroy(ev0); cudaEventDestroy(ev1);
         cudaFree(d_xq); cudaFree(d_xd); cudaFree(d_hq); cudaFree(d_hd);
@@ -939,6 +1240,7 @@ int main(int argc, char** argv) {
     test_cuda_q10();
     test_cuda_engram_3formats();
     test_cuda_q5k_and_wmma();
+    test_cuda_iq1s_iq1m_q6k();
     test_sparse_attn_partial_tile_finite();
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);
