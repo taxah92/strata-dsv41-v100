@@ -17,9 +17,12 @@ Tested on **2× NVIDIA Tesla V100-SXM2 (32 GB + 16 GB, PCIe Gen3 x16, PHB)** + A
 - **Calibrated `--expert-profile` + DSpark-3 tuning (`--dspark-conf 0.30 --dspark-block 8`, `DS4_SUFFIX=1`) + `DS4_ENGRAM_CACHE_MB=8192`**: raises live decode throughput from ~29–38 tok/s to **48.7–52.5 tok/s** (full quality, 6 experts) and 11.3K prefill to **640–646 tok/s**.
 
 ### Planned Volta `sm_70` Kernel Roadmap
-- **Wave 1**: Per-GPU CUDA Graphs (`WindowGraphs`) for 2-GPU layer-split (+15–18% measured on 1-GPU A/B) & zero-emulation `IQ1_S`/`IQ1_M` SMEM LUT replacing Volta-emulated `__vsub4`.
-- **Wave 2**: Native Volta `mma.m8n8k4` Tensor Core kernels for `Q5_K` (~95% of dense weights), `Q8_0`, `BF16` router, grouped `wo_a[0..7]`, and `Q1_0`/`IQ1_S` multi-token decode.
-- **Wave 3**: Volta Tensor Core `sparse_attn` and `mma.m8n8k4` `Q1_0`/`IQ1_S` expert prefill (replacing ~21 TFLOPS WMMA fallback).
+Full phased plan, `DS4_PROF` bottleneck breakdown, reuse map from `strata-v100-parallels`, and verification gates: [docs/PLAN-VOLTA.md](docs/PLAN-VOLTA.md).
+
+- **Phase 1**: Volta defaults (`DS4_ATTN_SPLIT`), zero-emulation `IQ1_S`/`IQ1_M` SMEM LUT replacing Volta-emulated `__vsub4`, and per-GPU CUDA Graphs (`WindowGraphs`) for 2-GPU layer-split (+15–18% measured on 1-GPU A/B).
+- **Phase 2**: Native Volta `mma.m8n8k4` Tensor Core kernels for `Q8_0`, `BF16` router, `Q5_K` (~95% of dense weights), and grouped `wo_a[0..7]`.
+- **Phase 3**: Volta `mma.m8n8k4` `Q1_0`/`IQ1_S` multi-token decode + expert prefill (replacing ~21 TFLOPS WMMA fallback).
+- **Phase 4**: Volta Tensor Core `sparse_attn` for long context (8K–1M).
 
 ---
 
