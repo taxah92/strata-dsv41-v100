@@ -1175,7 +1175,6 @@ public:
     }
     // recording starts before these layers (relative to the device's first layer): short segments first so the GPU starts
     // running immediately after embed or inter-GPU handoff while the host records the remaining layers
-    static bool cut(int il) { return cut_rel(il); }
     static bool cut_rel(int rel_il) { return rel_il == 0 || rel_il == 1 || rel_il == 4 || rel_il == 10 || rel_il == 20; }
     bool is_broken() const { return broken; }
     // the first window of a size runs without graphs: what the kernels allocate on first use must not be recorded
@@ -3371,13 +3370,16 @@ struct Model::Impl {
         }
         const bool tp_wants_recent = tp_rec.active && tp_rec.force_recent && o.expert_cache;
         const bool land_wants_recent = chunk > 0 && pk.gguf && ln_land && !lane_env_off();
+        // Keep LRU recent slots on partial-VRAM GGUF setups even when PCIe streaming is off (e.g. --decode-graphs on / DS4_STREAM=0):
+        // on 2xV100 (32+16 GB), DS4_RECENT=32 cuts CPU-lane expert misses from ~38% down to ~17% (+20-30% decode).
+        const bool partial_vram_recent = chunk > 0 && pk.gguf && o.expert_cache && gpu_expert_share() < 0.85;
         const float def_recent =
-            (chunk > 0 && pk.gguf && ((ln_land && !lane_env_off()) || tp_wants_recent))
+            (chunk > 0 && pk.gguf && (land_wants_recent || tp_wants_recent || partial_vram_recent))
                 ? (tp_rec.active ? (float) tp_rec.recent_slots
                                  : (devs.size() == 1 && gpu_expert_share() < 0.25 ? 8.0f : (float) tp_rec.recent_slots))
                 : 0.0f;
         recent_n = std::max(0, (int) env_f("DS4_RECENT", def_recent));
-        recent_from_land = land_wants_recent && !tp_wants_recent && std::getenv("DS4_RECENT") == nullptr && recent_n > 0;
+        recent_from_land = land_wants_recent && !tp_wants_recent && !partial_vram_recent && std::getenv("DS4_RECENT") == nullptr && recent_n > 0;
         if (chunk > 0) {
             chunk = std::min(kMaxChunk, std::max(dc != nullptr ? 16 : 256, chunk / 16 * 16));
             eg_cap = (size_t) chunk;
@@ -3588,9 +3590,13 @@ struct Model::Impl {
                         if (l.mtp) mtp_dense += (double) l.dense_bytes;
                     const double g0_exp_budget_est = std::max(0.0, cap[0] - mtp_dense - pd[(size_t) NL] / (double) G);
                     const double g0_trunk_exp_est = pe[(size_t) NL] / (double) G;
+                    // On multi-GPU layer-split with >= 24 GiB GPU0 (e.g. 32+16 GB V100s), keeping DSpark in GPU0 VRAM
+                    // cuts drafting latency ~2x while preserving balanced trunk VRAM across both cards.
+                    const bool mgpu_big_g0 = G > 1 && devs[0].total >= (24ull << 30);
                     const bool dspark_cpu_est = force_cpu ||
-                                                (!force_vram && (tp_sp.dspark_cpu_experts ||
-                                                                 (g0_trunk_exp_est > 0.0 && g0_exp_budget_est < 0.60 * g0_trunk_exp_est)));
+                                                (!force_vram && !mgpu_big_g0 &&
+                                                 (tp_sp.dspark_cpu_experts ||
+                                                  (g0_trunk_exp_est > 0.0 && g0_exp_budget_est < 0.60 * g0_trunk_exp_est)));
                     const int hot_m_est = default_dspark_hot_exp(tp_sp);
                     for (const Layer& l : L)
                         if (l.mtp) {
@@ -3631,41 +3637,52 @@ struct Model::Impl {
                             if (il > yl_sp && (g.ratios[(size_t) il] != 1 || L[(size_t) il].kv_src)) ok_yl = false;
                         }
                         if (ok_yl) {
-                            // Balance 2-GPU YOCO pipeline: pre-YOCO layers carry duty 1.0, YOCO-skipped suffix layers
-                            // carry duty w_yoco (0.02, long-prompt tail duty) and post-overlap compute weight comp_w (8.00)
-                            // because pinned RAM PCIe streaming overlaps compute with ~0 ms read wait.
-                            constexpr double w_yoco = 0.02;
-                            constexpr double comp_w = 8.00;
-                            std::vector<double> pe_eff(NL + 1, 0.0), pw(NL + 1, 0.0);
-                            for (int il = 0; il < NL; ++il) {
-                                const double w = il < yl_sp ? 1.0 : w_yoco;
-                                pe_eff[(size_t) il + 1] = pe_eff[(size_t) il] + w * (double) L[(size_t) il].blob * L[(size_t) il].n_exp;
-                                pw[(size_t) il + 1] = pw[(size_t) il] + w;
-                            }
-                            const double unit_comp = std::max(pe[(size_t) NL], pd[(size_t) NL]) / std::max(1, NL);
-                            auto cost_yoco = [&](int gi, int a, int b) {
-                                const int nm = (int) groups[(size_t) gi].mem.size();
-                                const double dense = (pd[(size_t) b] - pd[(size_t) a]) * (nm > 1 ? 1.3 : 1.0);
-                                const double exp_tot = pe[(size_t) b] - pe[(size_t) a];
-                                const double vram_avail = std::max(0.0, cap[(size_t) gi] - dense);
-                                const double fit_frac = exp_tot > 0.0 ? std::min(1.0, vram_avail / exp_tot) : 1.0;
-                                const double stream_eff = (1.0 - fit_frac) * (pe_eff[(size_t) b] - pe_eff[(size_t) a]);
-                                const double comp_eff = comp_w * unit_comp * (pw[(size_t) b] - pw[(size_t) a]);
-                                return (stream_eff + comp_eff) / (double) nm;
-                            };
-                            double best_y = 1e300;
-                            int best_a = cut[1][(size_t) NL];
-                            for (int a = 1; a <= yl_sp; ++a) {
-                                const double v = std::max(cost_yoco(0, 0, a), cost_yoco(1, a, NL));
-                                if (v < best_y) {
-                                    best_y = v;
-                                    best_a = a;
+                            const bool asym_vram = cap[0] >= 1.35 * cap[1] || cap[1] >= 1.35 * cap[0];
+                            if (asym_vram) {
+                                // Asymmetric 2-GPU VRAM (e.g. 32 GB + 16 GB): keep the VRAM-balanced DP cut clamped to
+                                // <= yl_sp so GPU1 keeps the YOCO source layer + suffix without starving GPU1 of decode experts.
+                                const int best_a = std::max(1, std::min(cut[1][(size_t) NL], yl_sp));
+                                cut[1][(size_t) NL] = best_a;
+                                if (o.verbose)
+                                    std::fprintf(stderr, "ds4: asymmetric 2-GPU VRAM-balanced split: %d,%d (yl=%d, cap=%.1f/%.1f GB)\n",
+                                                 best_a, NL - best_a, yl_sp, cap[0] / 1e9, cap[1] / 1e9);
+                            } else {
+                                // Balance 2-GPU YOCO pipeline: pre-YOCO layers carry duty 1.0, YOCO-skipped suffix layers
+                                // carry duty w_yoco (0.02, long-prompt tail duty) and post-overlap compute weight comp_w (8.00)
+                                // because pinned RAM PCIe streaming overlaps compute with ~0 ms read wait.
+                                constexpr double w_yoco = 0.02;
+                                constexpr double comp_w = 8.00;
+                                std::vector<double> pe_eff(NL + 1, 0.0), pw(NL + 1, 0.0);
+                                for (int il = 0; il < NL; ++il) {
+                                    const double w = il < yl_sp ? 1.0 : w_yoco;
+                                    pe_eff[(size_t) il + 1] = pe_eff[(size_t) il] + w * (double) L[(size_t) il].blob * L[(size_t) il].n_exp;
+                                    pw[(size_t) il + 1] = pw[(size_t) il] + w;
                                 }
+                                const double unit_comp = std::max(pe[(size_t) NL], pd[(size_t) NL]) / std::max(1, NL);
+                                auto cost_yoco = [&](int gi, int a, int b) {
+                                    const int nm = (int) groups[(size_t) gi].mem.size();
+                                    const double dense = (pd[(size_t) b] - pd[(size_t) a]) * (nm > 1 ? 1.3 : 1.0);
+                                    const double exp_tot = pe[(size_t) b] - pe[(size_t) a];
+                                    const double vram_avail = std::max(0.0, cap[(size_t) gi] - dense);
+                                    const double fit_frac = exp_tot > 0.0 ? std::min(1.0, vram_avail / exp_tot) : 1.0;
+                                    const double stream_eff = (1.0 - fit_frac) * (pe_eff[(size_t) b] - pe_eff[(size_t) a]);
+                                    const double comp_eff = comp_w * unit_comp * (pw[(size_t) b] - pw[(size_t) a]);
+                                    return (stream_eff + comp_eff) / (double) nm;
+                                };
+                                double best_y = 1e300;
+                                int best_a = cut[1][(size_t) NL];
+                                for (int a = 1; a <= yl_sp; ++a) {
+                                    const double v = std::max(cost_yoco(0, 0, a), cost_yoco(1, a, NL));
+                                    if (v < best_y) {
+                                        best_y = v;
+                                        best_a = a;
+                                    }
+                                }
+                                cut[1][(size_t) NL] = best_a;
+                                if (o.verbose)
+                                    std::fprintf(stderr, "ds4: YOCO-aware 2-GPU split: %d,%d (yl=%d, w_yoco=%.2f, comp=%.2f)\n",
+                                                 best_a, NL - best_a, yl_sp, w_yoco, comp_w);
                             }
-                            cut[1][(size_t) NL] = best_a;
-                            if (o.verbose)
-                                std::fprintf(stderr, "ds4: YOCO-aware 2-GPU split: %d,%d (yl=%d, w_yoco=%.2f, comp=%.2f)\n",
-                                             best_a, NL - best_a, yl_sp, w_yoco, comp_w);
                         }
                     }
                 }
@@ -6441,7 +6458,8 @@ struct Model::Impl {
                 hip_dspark_cpu_exp = !is_uma;
             }
 #endif
-            const bool dspark_cpu_exp = force_cpu || (!force_vram && (hip_dspark_cpu_exp || tight_prof().dspark_cpu_experts || (want > 0.0 && budget < 0.60 * want)));
+            const bool mgpu_big_g0 = groups.size() > 1 && devs[0].total >= (24ull << 30);
+            const bool dspark_cpu_exp = force_cpu || (!force_vram && !mgpu_big_g0 && (hip_dspark_cpu_exp || tight_prof().dspark_cpu_experts || (want > 0.0 && budget < 0.60 * want)));
             const TightVramProfile tp_mtp = tight_prof();
             double budget_t = budget;
             double mtp_cpu_bytes = 0.0;
@@ -11404,11 +11422,13 @@ struct Model::Impl {
         const char* v = std::getenv("DS4_STREAM");
         return v != nullptr ? v : std::getenv("STRATA_DS4_STREAM");
     }
-    static bool lane_env_off() {
+    bool lane_env_off() const {
         const char* v = lane_env();
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-        // Discrete NVIDIA CUDA: on by default (one_gpu_path() gates integrated/TP; DS4_STREAM=0 turns it off).
-        return v != nullptr && std::atoi(v) == 0;
+        if (v != nullptr) return std::atoi(v) == 0;
+        // When --decode-graphs on is explicitly requested without DS4_STREAM=1, disable PCIe lane so ln_layer stays
+        // empty and CUDA Graphs actually engage (PCIe Gen3 streaming is 5-7x slower than EPYC CPU lane anyway).
+        return o.decode_graphs;
 #else
         return v == nullptr || std::atoi(v) == 0;
 #endif
