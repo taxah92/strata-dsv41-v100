@@ -1,0 +1,11 @@
+Project Maya — MIT License Notice
+=================================
+
+Selected DeepSeek-V4.1-Flash engine components under `engine/src/dsv41/` (including
+`ds4_main.cpp`, `ds4_model.cu`, `ds4_kernels.cu`, `ds4_gguf.cu`, `ds4_iq.cu`,
+`ds4_vision.cu`, and `vendor/{exl3,sampler,moe_win}*`) are ported from
+[Project Maya](https://github.com/mw00/project-maya) (v1.1.17) via
+[Niko1221/Strata](https://github.com/Niko1221/Strata).
+
+Copyright (c) 2026 Peasant Smith and the Project Maya contributors.
+Licensed under the MIT License (see top-level `LICENSE`).
