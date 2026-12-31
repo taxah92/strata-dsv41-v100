@@ -34,27 +34,36 @@ After **Wave 0** (config-only tuning, deployed to prod 2026-12-31):
 
 ## 2. Phased Roadmap (Simple → Complex)
 
-### Phase 1 — Quick Wins Without New Tensor Core Kernels (High ROI, Low Risk)
+### Phase 1 — Quick Wins Without New Tensor Core Kernels (High ROI, Low Risk) — **COMPLETED (2026-12-31)**
 
-#### Step 1.1 — Volta Defaults & Zero-`__vsub4` `IQ1_S` / `IQ1_M` / `Q6_K`
-- **Targets:**
-  - `engine/src/dsv41/ds4_kernels.cu` (`split_enabled()`): enable `DS4_ATTN_SPLIT` by default on discrete CUDA `sm_70+` (currently gated on `device_cuda_discrete_sm80_plus()`).
-  - `engine/src/dsv41/ds4_iq.cu` (`iq1_codes`, `mv_iq1s_sub8_kernel`, `Q6_K` decode): eliminate Volta-emulated `__vsub4` (16 calls/block in `mv_iq1s_sub8_kernel`) using pre-computed SMEM `int8` LUT planes (zero bank conflicts, 0 extra VRAM, kill-switch `STRATA_DS4_IQ1S_V70=0`).
-- **Reuse from `strata-v100-parallels`:** `engine/src/kernels/cuda/moe_volta_v70.cu` (Step 5.3a split-bank SMEM LUT & register-only negation).
-- **Expected gain:** `+4–8%` decode (directly hits 26/40 `IQ1_S` `down` layers), bitwise exact.
+#### Step 1.1 — Volta Defaults & Zero-`__vsub4` `IQ1_S` / `IQ1_M` / `Q6_K` (`1e85af9`, DONE)
+- **Implemented:**
+  - `engine/src/dsv41/ds4_kernels.cu` (`split_enabled()`): `DS4_ATTN_SPLIT` enabled by default on discrete CUDA `sm_70+` (`maj >= 7 && integrated == 0`, kill-switch `DS4_ATTN_SPLIT=0`).
+  - `engine/src/dsv41/ds4_iq.cu`: eliminated all Volta-emulated `__vsub4` in `iq1_codes`, `decode_b<kQ6_K>`, and `mv_iq1s_sub8_kernel` using provably bitwise-exact 2-op carry-free SWAR `((x + K) ^ 0x80808080u)`.
+  - Fixed Volta `sm_70` SMEM occupancy cliff in `gate_up_kernel<kIQ1_S/M>` & `down_kernel<kIQ1_S/M>` (`STRATA_DS4_IQ1S_V70=1` default on `sm_70`, kill-switch `=0`): switched from 32.8 KiB LUT (1 CTA/SM on default 48 KiB carveout) to 8.2 KiB `iq1s_grid_gpu` LUT + zero-`__vsub4` SWAR (3–4 CTAs/SM, 4× less codebook load).
+  - `engine/tests/dsv41/ds4_q10_cuda_test.cu`: added FP64 parity tests for `IQ1_S` (`mv`, `gate_up`, `down`, `NC=1` vs `NC=6` `bit_diffs=0`) and `Q6_K` (`mv6`) plus 6-expert `IQ1_S` 1214 decode microbenchmark.
+- **Measured on V100 (999 MHz):**
+  - Microbenchmark `IQ1_S` 6-expert decode: **`+21.8%` to `+26.3%`** (`ne=1`: `0.126 → 0.103 ms`, `ne=4`: `0.245 → 0.198 ms`, `ne=6`: `0.327 → 0.259 ms`, `ne=8`: `0.408 → 0.335 ms`; `down` `-27%`).
+  - End-to-end 2×V100 verify round: `-7.6%` to `-10.3%`.
+  - Gates: `ctest` 5/5 PASS, 4× `compute-sanitizer` (`memcheck`/`synccheck`/`initcheck`/`racecheck`) **0 errors / 0 hazards**, `mv_iq1s_sub8_kernel` & `gate_up_kernel<kIQ1_S>` `STACK:0 LOCAL:0`.
 
-#### Step 1.2 — Per-GPU CUDA Graphs for 2-GPU Layer-Split (`--decode-graphs on`)
-- **Targets:**
-  - `engine/src/dsv41/ds4_model.cu` (`WindowGraphs`, `use_graphs()` around `:1166` and `:15694–15760`): replace single `WindowGraphs win_graphs` and `devs.size() == 1` restriction with per-device `WindowGraphs win_graphs[kMaxDevs]`.
-  - Capture GPU0 (`[0..19]` + DSpark) and GPU1 (`[20..39]` + `lm_head`) independently, splitting segments cleanly around inter-GPU P2P/host handoff transfers; kill-switch `STRATA_DS4_MGPU_GRAPHS=0`.
-- **Reuse from `strata-v100-parallels`:** segment graph capture hygiene & stateless checks from `verify.cpp`.
-- **Expected gain:** `+14–18%` decode (target **~58–62 tok/s**), `-25–30%` drafting latency.
+#### Step 1.2 — Per-GPU CUDA Graphs for 2-GPU Layer-Split (`--decode-graphs on`) (`528dc79`, DONE)
+- **Implemented:**
+  - `engine/src/dsv41/ds4_model.cu`: replaced single `WindowGraphs` + `devs.size() == 1` guard with per-device `WindowGraphs win_graphs[kMaxGraphDevs]` (`cudaSetDevice(dev_id)` in `begin`/`submit`/`abandon`/destructor, kill-switch `STRATA_DS4_MGPU_GRAPHS=0`).
+  - Relative per-device segment cuts (`cut_rel(il - dev_start_il)` at `0, 1, 4, 10, 20`) so GPU1 starts executing layer 20 immediately after handoff while host records layers 21..39.
+  - Cross-device `ev_seed` wait on all devices owning DSpark tap layers before capture, plus deferred cross-device `replicate()` H2D flushing at device transitions after `submit` + `a.ev_out`.
+- **Verified:** Exact 256/256 greedy token parity (`graphs=off` vs `graphs=on` on both 8.2K C++ and 8.2K Ru+Python OOD), `+3.4%` to `+5.4%` on warm steady-state `--serve` requests, post-11.3K VRAM free `460 / 466 MiB`, ECC `0/0`.
 
-#### Step 1.3 — Asymmetric 2-GPU Auto-Split & Runtime Cache Hygiene
-- **Targets:**
-  - `engine/src/dsv41/ds4_model.cu` (`YOCO-aware 2-GPU split` around `:3615–3665` and `dspark_cpu_est` around `:3565–3590`): default balanced split (`20,20` on 32+16 GB) and keep DSpark in VRAM on >= 24 GB GPU0 without manual env overrides.
-  - Benchmark `DS4_RECENT` (LRU recent slots) and `DS4_COPY_PIN` under 2-GPU graphs while verifying `>= 400 MiB` VRAM headroom for QTC miners.
-- **Expected gain:** `+3–6%` OOD decode stability, cleaner defaults.
+#### Step 1.3 — Asymmetric 2-GPU Auto-Split & Runtime Cache Hygiene (`77f202d`, DONE)
+- **Implemented:**
+  - `engine/src/dsv41/ds4_model.cu`: asymmetric 2-GPU VRAM auto-split (`cap[0] >= 1.35 * cap[1]` → VRAM-balanced DP clamped to `<= yl_sp` = automatic `20,20` on 32+16 GB without `DS4_SPLIT=20,20`).
+  - DSpark kept in VRAM by default on multi-GPU with `GPU0 >= 24 GiB` without `DS4_DSPARK_VRAM=1`.
+  - Disable PCIe streaming (`DS4_STREAM=0`) by default when `--decode-graphs on` (EPYC 7532 CPU lane `0.071 ms` is 7.3× faster than PCIe Gen3 `0.521 ms`; previously 3 streamed layers silently blocked CUDA Graphs and added `-30%` drafting jitter), while preserving LRU recent slots (`DS4_RECENT=32`) on partial-VRAM GGUF setups (`gpu_expert_share() < 0.85`, cutting CPU-lane misses from `38% → 17%`).
+- **Combined Phase 1 steady-state `--serve` results (zero manual split/DSpark/attn/recent env vars, 2×V100 HBM 999 MHz, ECC `0/0`):**
+  - 8.2K C++: **`53.4–68.1 tok/s`** decode (prefill `469–489 tok/s`)
+  - 8.2K Ru+Python OOD: **`51.0 tok/s`** decode (prefill `494 tok/s`, up from `41.8 tok/s` Wave 0!)
+  - 11.3K C++: **`75.3–76.5 tok/s`** decode (prefill `591–592 tok/s`, post-11.3K free VRAM `460 / 466 MiB`)
+  - 4-prompt steady-state mean: **`62.0 tok/s`** (vs `48.7–52.5 tok/s` Wave 0, **`+20–25%`**!).
 
 ---
 
