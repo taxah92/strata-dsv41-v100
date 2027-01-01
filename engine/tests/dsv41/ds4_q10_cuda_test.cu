@@ -1357,7 +1357,7 @@ static double rel_l2(const std::vector<float>& a, const std::vector<float>& b) {
 
 // Step 4.1 (docs/PLAN-VOLTA.md): the Volta mma.m8n8k4 sparse attention against the scalar kernel it replaces on sm_70.
 // The scalar kernel is the reference (F32); the same inputs go through sparse_attn with the new kernel forced on.
-void test_sparse_attn_v70_parity() {
+void test_sparse_attn_v70_parity(bool quick = false) {
     namespace attnv70 = strata::ds4::attnv70;
     int dev = 0, maj = 0, min = 0;
     CK(cudaGetDevice(&dev));
@@ -1397,12 +1397,15 @@ void test_sparse_attn_v70_parity() {
     const int Ts[] = {16, 17, 31, 32, 64, 129};
     const int Hs[] = {16, 64};
     const long long P0[] = {0, 3, 127, 5000};   // n_sel 0..32 / 1..33 / 32..64 / 512 (kcap), n_win 1..T / 4..T+3 / 128 / 128
+    const int nT = quick ? 1 : 6, nH = quick ? 1 : 2, nP = quick ? 1 : 4;   // --quick: T = 129, H = 64, p0 = 5000 (the widest case)
     const float scale = 1.0f / std::sqrt((float) D);
     int ncase = 0, bad = 0;
     double worst2 = 0.0, worst1 = 0.0;
-    for (int T : Ts)
-        for (int H : Hs)
-            for (long long p0 : P0) {
+    for (int iT = 0; iT < nT; ++iT)
+        for (int iH = 0; iH < nH; ++iH)
+            for (int iP = 0; iP < nP; ++iP) {
+                const int T = Ts[quick ? 5 : iT], H = Hs[quick ? 1 : iH];
+                const long long p0 = P0[quick ? 3 : iP];
                 const size_t n = (size_t) T * H * D;
                 std::vector<float> h_q(n), h_sink(H), ref(n), got(n);
                 for (auto& x : h_q) x = uq(rng);
@@ -1554,29 +1557,34 @@ void bench_sparse_attn_v70() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool do_bench = false;
-    for (int i = 1; i < argc; ++i)
+    bool do_bench = false, only_attn = false, quick = false;
+    for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+        else if (std::strcmp(argv[i], "--only") == 0 && i + 1 < argc && std::strcmp(argv[i + 1], "attn") == 0) only_attn = true;   // (the sanitizer runs)
+        else if (std::strcmp(argv[i], "--quick") == 0) quick = true;
+    }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) {
         std::printf("SKIPPED: no CUDA device found\n");
         return 77;
     }
     std::printf("Running strata-dsv41 GPU Q1_0 + Q5_K + WMMA + 3-format Engram tests...\n");
-    test_cuda_q10();
-    test_cuda_engram_3formats();
-    test_cuda_q5k_and_wmma();
-    test_cuda_iq1s_iq1m_q6k();
-    test_router_bf16();
+    if (!only_attn) {
+        test_cuda_q10();
+        test_cuda_engram_3formats();
+        test_cuda_q5k_and_wmma();
+        test_cuda_iq1s_iq1m_q6k();
+        test_router_bf16();
+    }
     test_sparse_attn_partial_tile_finite();
-    test_sparse_attn_v70_parity();
+    test_sparse_attn_v70_parity(quick);
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);
         return 1;
     }
     std::printf("ALL ds4_q10_cuda_test CHECKS PASSED!\n");
     if (do_bench) {
-        bench_q10_1214();
+        if (!only_attn) bench_q10_1214();
         bench_sparse_attn_v70();
     }
     return 0;

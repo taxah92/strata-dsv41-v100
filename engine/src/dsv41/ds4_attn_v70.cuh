@@ -273,6 +273,7 @@ __global__ void __launch_bounds__(kV70Threads, 2) sparse_attn_v70_mma_kernel(
             float sum = p;
 #pragma unroll
             for (int o = 8; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            __syncwarp();   // the 16 lanes read m_run[h] / den[h] above, lane 0 writes them here
             if (k == 0) {
                 const float rscale = expf(mo - mn);
                 ts[h] = rscale;
