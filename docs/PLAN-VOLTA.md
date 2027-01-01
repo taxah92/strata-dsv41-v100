@@ -102,6 +102,12 @@ After **Wave 0** (config-only tuning, deployed to prod 2026-12-31):
 - **Targets:** `engine/src/dsv41/ds4_iq.cu` (replace 21-TFLOPS `set_tc_kernel` WMMA fallback on `sm_70` with native `mma.m8n8k4` `BM=64`/`BM=32`, kill-switch `STRATA_DS4_PF_EXP_V70=0`).
 - **Reuse from `strata-v100-parallels`:** `engine/src/kernels/cuda/i8h_volta.cuh` (377 lines, `BM=64`/`BM=32`, bank-free `I8H_LDH=132`, 3 CTA/SM in 96 KB SMEM) combined with `set_mma_bm64/32` block-loader structure from `ds4_iq.cu`.
 - **Expected gain:** expert prefill **21 → 60–80 TFLOPS (~2.5–3×)**; overall 8K–11K prefill **`+30–45%`**.
+- **Implemented, not deployed (branch `feat/v70-expert-prefill` = `86de99e`, default OFF):**
+  - `engine/src/dsv41/ds4_pf_v70.cuh` + a hook in `launch_set`: `set_v70_kernel<T, GU, BMT>` for Q1_0 and IQ1_S with hybrid tiles (wide warp tiles from 33 rows, narrow `BMT=32` on the tail). `STRATA_DS4_PF_EXP_V70=1` enables them (default 0), `STRATA_DS4_PF_EXP_V70_FAT=1` also takes the busy experts from the FP16 cuBLAS path, `STRATA_DS4_PF_V70_TILE=0` selects the old narrow tiles.
+  - Gates: bit-identical to the WMMA path (`max|d| = 0`) on 513 experts with 1…512 rows; memcheck / initcheck / synccheck 0 errors, racecheck 0 hazards; `STACK:0 LOCAL:0`.
+  - Kernel bench vs WMMA (TFLOPS gate+up+down): 17–32 rows 15.3 → 29.0 (Q1_0) / 13.5 → 20.8 (IQ1_S); 33–63 rows 29.8 → 43.7 / 25.3 → 31.4; 80–120 rows 33.7 → 49.9 / 29.9 → 37.9.
+  - Engine ABBA (14.7K prefill, 3 cold prompts): 754–756 tok/s baseline → 762 tok/s (+1 %) → 773 tok/s with `FAT=1` (+2.3 %) — inside the run-to-run spread, so the kernels stay opt-in. The first engine run crashed with `illegal memory access`: the `BMT=64` tile read and wrote rows past an expert with 33–63 rows, and the unit test hid it because the next expert's tile overwrote them. Fixed in `ee08e14`; the test now ends with 33/47/63-row experts and catches it under memcheck (16 errors before, 0 after).
+  - The 60–80 TFLOPS target is not reachable as written: with FP32 accumulation the `m8n8k4` ceiling is ~62.5 TFLOPS (half of 125), and Q1_0 already issues ~58–64 TFLOPS on a full tile. IQ1_S (37.9) is limited by the selector-table loads.
 
 #### Step 3.3 (Optional) — `MXFP4` Volta Optimization for DSpark-3
 - **Targets:** `engine/src/dsv41/ds4_gguf.cu` (`mx_mv_kernel` for `T=1..2`, paired projections / fused draft head).
