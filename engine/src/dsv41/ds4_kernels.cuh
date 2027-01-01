@@ -95,6 +95,11 @@ void gemv_f16_rows(const uint16_t* W, const float* x, size_t ldx, int n, int k, 
 /// inference computes them (linear(x.float(), weight.float())) - a warp a row, the same summing order for any T, so
 /// the token, window and chunk paths get the same bits.
 void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s);
+/// The same with W BF16 bits [n][k] (the router of a pack that keeps it in BF16): the weights are widened on the fly, so
+/// each logit is gemv_f32's bit for bit on the F32 values the BF16 ones stand for.  (CUDA only.)
+void gemv_bf16(const uint16_t* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s);
+/// W32[i] = the F32 value of the BF16 bits W[i], n values (CUDA only).
+void bf16_widen(const uint16_t* W, float* W32, size_t n, cudaStream_t s);
 
 /// The router, row t: scores = sqrt(softplus(logits[t])) (n experts, rows 1024 apart), the top `k` of scores + bias;
 /// weights from the unbiased scores, normalized to sum 1 (+1e-20) and times route_scale -> idx[t][i], w[t][i] (rows
