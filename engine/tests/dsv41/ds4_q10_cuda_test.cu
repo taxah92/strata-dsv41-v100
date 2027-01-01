@@ -19,6 +19,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -942,6 +944,345 @@ void test_cuda_iq1s_iq1m_q6k() {
     }
 }
 
+// IQ1_S (256 values a block: fp16 d, qs[32], qh[8] u16) element j as FP64 - ggml's dequantize_row_iq1_s
+double ref_iq1s_elem(const uint8_t* blk, int j) {
+    uint16_t dh;
+    std::memcpy(&dh, blk, 2);
+    const double d = (double) strata::kernels::f32_from_f16(dh) * 0.125;
+    const int ib = j >> 5, l = (j >> 3) & 3, pos = j & 7;
+    uint16_t qh;
+    std::memcpy(&qh, blk + 34 + 2 * ib, 2);
+    const double ds = d * (double) (2 * ((qh >> 12) & 7) + 1);
+    const uint32_t idx = (((uint32_t) qh >> 4) & 0x800u) | blk[2 + 4 * ib + l] | (((uint32_t) (qh >> (3 * l)) & 7u) << 8);
+    const uint2 c = kHostIq1mCodes[idx];
+    const int8_t code = (int8_t) (((pos < 4 ? c.x : c.y) >> (8 * (pos & 3))) & 0xffu);
+    return ds * (double) code;
+}
+
+// Step 3.2 of docs/PLAN-VOLTA.md: the Volta mma.m8n8k4 expert prefill tiles (ds4_pf_v70.cuh) against the WMMA tiles
+// (pf_v70_force(0)) and an FP64 reference.  One call of 513 experts (> kLightMaxExp: the light kernels stay out, the
+// tiles take every row count) whose row counts are 1, 7, 17, 32, 33, 63, 64, 65, 97, 128, 129, 200, 512, then 1, and
+// the last three experts 33, 47 and 63 (a partial 64-tile at the very end of the buffers: a tile that reads or writes
+// past its expert's rows runs off them there - the engine's buffers hold exactly the set's rows).
+void test_pf_v70_set() {
+    namespace iq = strata::ds4::gguf::iq;
+    std::mt19937 rng(20270101);
+    std::uniform_int_distribution<int> bdist(0, 255);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+    constexpr int D = 512, FF = 256, NEXP = 513;
+    constexpr float limit = 2.0f;
+    const int pattern[] = {1, 7, 17, 32, 33, 63, 64, 65, 97, 128, 129, 200, 512};
+
+    for (int type : {iq::kQ1_0, iq::kIQ1_S}) {
+        const bool q10 = type == iq::kQ1_0;
+        const int bv = q10 ? 128 : 256, bb = q10 ? 18 : 50;
+        auto make_w = [&](int rows, int cols) {
+            const size_t rb = (size_t) (cols / bv) * bb;
+            std::vector<uint8_t> m((size_t) rows * rb);
+            for (int r = 0; r < rows; ++r)
+                for (int b = 0; b < cols / bv; ++b) {
+                    uint8_t* p = m.data() + (size_t) r * rb + (size_t) b * bb;
+                    const uint16_t dh = strata::kernels::f16_from_f32(fdist(rng) * (q10 ? 0.25f : 0.2f));
+                    std::memcpy(p, &dh, 2);
+                    for (int i = 2; i < bb; ++i) p[i] = (uint8_t) bdist(rng);
+                }
+            return m;
+        };
+        auto dense = [&](const std::vector<uint8_t>& m, int rows, int cols) {
+            const size_t rb = (size_t) (cols / bv) * bb;
+            std::vector<double> w((size_t) rows * cols);
+            for (int r = 0; r < rows; ++r)
+                for (int c = 0; c < cols; ++c) {
+                    const uint8_t* b = m.data() + (size_t) r * rb + (size_t) (c / bv) * bb;
+                    w[(size_t) r * cols + c] = q10 ? ref_q10_elem(b, c % bv) : ref_iq1s_elem(b, c % bv);
+                }
+            return w;
+        };
+        const auto h_w1 = make_w(FF, D), h_w3 = make_w(FF, D), h_w2 = make_w(D, FF);
+        const auto d_w1 = dense(h_w1, FF, D), d_w3 = dense(h_w3, FF, D), d_w2 = dense(h_w2, D, FF);
+        const size_t off_w1 = 0;
+        const size_t off_w3 = (h_w1.size() + 255u) & ~255u;
+        const size_t off_w2 = (off_w3 + h_w3.size() + 255u) & ~255u;
+        const size_t blob_bytes = (off_w2 + h_w2.size() + 255u) & ~255u;
+        std::vector<uint8_t> h_blob(blob_bytes, 0);
+        std::memcpy(h_blob.data() + off_w1, h_w1.data(), h_w1.size());
+        std::memcpy(h_blob.data() + off_w3, h_w3.data(), h_w3.size());
+        std::memcpy(h_blob.data() + off_w2, h_w2.data(), h_w2.size());
+
+        std::vector<int> h_bounds(NEXP + 1, 0);
+        for (int e = 0; e < NEXP; ++e)
+            h_bounds[e + 1] = h_bounds[e] + (e < 13 ? pattern[e] : e == NEXP - 3 ? 33 : e == NEXP - 2 ? 47 : e == NEXP - 1 ? 63 : 1);
+        const int total = h_bounds[NEXP];
+        const int max_rows = 512;
+        std::vector<uint16_t> h_xf16((size_t) total * D);
+        for (auto& v : h_xf16) v = strata::kernels::f16_from_f32(fdist(rng));
+        std::vector<int> h_idx(total);
+        std::iota(h_idx.begin(), h_idx.end(), 0);
+        std::shuffle(h_idx.begin(), h_idx.end(), rng);   // (the gate / up gather)
+
+        // the FP64 reference: h = clamped SwiGLU over the FP16 activations, y = down over h rounded to FP16 (as the tiles store it)
+        std::vector<double> ref_h((size_t) total * FF);
+        std::vector<float> ref_h16((size_t) total * FF);
+        std::vector<double> xd(D);
+        for (int r = 0; r < total; ++r) {
+            const uint16_t* x = h_xf16.data() + (size_t) h_idx[r] * D;
+            for (int c = 0; c < D; ++c) xd[c] = (double) strata::kernels::f32_from_f16(x[c]);
+            for (int o = 0; o < FF; ++o) {
+                const double* w1 = d_w1.data() + (size_t) o * D;
+                const double* w3 = d_w3.data() + (size_t) o * D;
+                double gv = 0.0, uv = 0.0;
+                for (int c = 0; c < D; ++c) {
+                    gv += xd[c] * w1[c];
+                    uv += xd[c] * w3[c];
+                }
+                gv = std::min(gv, (double) limit);
+                uv = std::max(-(double) limit, std::min((double) limit, uv));
+                const double hv = (gv / (1.0 + std::exp(-gv))) * uv;
+                ref_h[(size_t) r * FF + o] = hv;
+                ref_h16[(size_t) r * FF + o] = strata::kernels::f32_from_f16(strata::kernels::f16_from_f32((float) hv));
+            }
+        }
+        std::vector<double> ref_y((size_t) total * D);
+        for (int r = 0; r < total; ++r)
+            for (int o = 0; o < D; ++o) {
+                const double* w2 = d_w2.data() + (size_t) o * FF;
+                double dv = 0.0;
+                for (int c = 0; c < FF; ++c) dv += (double) ref_h16[(size_t) r * FF + c] * w2[c];
+                ref_y[(size_t) r * D + o] = dv;
+            }
+
+        uint8_t* d_blob = nullptr;
+        int *d_b = nullptr, *d_ix = nullptr;
+        uint16_t *d_xf16 = nullptr, *d_h16 = nullptr;
+        float* d_sy = nullptr;
+        CK(cudaMalloc(&d_blob, blob_bytes));
+        CK(cudaMalloc(&d_b, (size_t) (NEXP + 1) * sizeof(int)));
+        CK(cudaMalloc(&d_ix, (size_t) total * sizeof(int)));
+        CK(cudaMalloc(&d_xf16, (size_t) total * D * sizeof(uint16_t)));
+        CK(cudaMalloc(&d_h16, (size_t) total * FF * sizeof(uint16_t)));
+        CK(cudaMalloc(&d_sy, (size_t) total * D * sizeof(float)));
+        CK(cudaMemcpy(d_blob, h_blob.data(), blob_bytes, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_b, h_bounds.data(), (size_t) (NEXP + 1) * sizeof(int), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_ix, h_idx.data(), (size_t) total * sizeof(int), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_xf16, h_xf16.data(), (size_t) total * D * sizeof(uint16_t), cudaMemcpyHostToDevice));
+
+        iq::SetArgs sa{};
+        sa.wbase = d_blob;
+        sa.stride = 0;   // (every expert the same weights)
+        sa.tr[0] = off_w1;
+        sa.tr[1] = off_w3;
+        sa.tr[2] = off_w2;
+        sa.bounds = d_b;
+        sa.row0 = 0;
+        sa.max_rows = max_rows;
+        sa.n_exp = NEXP;
+        sa.n_embd = D;
+        sa.n_ff = FF;
+        sa.limit = limit;
+        sa.xf16 = d_xf16;
+        sa.idx = d_ix;
+        sa.ldx = D;
+        sa.h = d_h16;
+        sa.ldo = FF;
+        sa.tg = type;
+        sa.td = type;
+        iq::SetArgs sd = sa;
+        sd.xh = d_h16;
+        sd.ldx = FF;
+        sd.y = d_sy;
+        sd.ldo = D;
+
+        std::vector<uint16_t> h_got[2];
+        std::vector<float> y_got[2];
+        for (int mode : {0, 1}) {
+            iq::pf_v70_force(mode);
+            CK(cudaMemset(d_h16, 0xff, (size_t) total * FF * sizeof(uint16_t)));   // (poison: NaN)
+            CK(cudaMemset(d_sy, 0xff, (size_t) total * D * sizeof(float)));
+            CHECK(iq::set_gate_up(sa, nullptr), "iq::set_gate_up(%s, PF_EXP_V70=%d) failed", iq::name(type), mode);
+            CHECK(iq::set_down(sd, nullptr), "iq::set_down(%s, PF_EXP_V70=%d) failed", iq::name(type), mode);
+            CK(cudaDeviceSynchronize());
+            h_got[mode].resize((size_t) total * FF);
+            y_got[mode].resize((size_t) total * D);
+            CK(cudaMemcpy(h_got[mode].data(), d_h16, (size_t) total * FF * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(y_got[mode].data(), d_sy, (size_t) total * D * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+        iq::pf_v70_force(-1);
+
+        double num[2][2] = {}, den[2] = {}, max_diff = 0.0;
+        int nonfinite[2] = {0, 0};
+        for (int mode : {0, 1}) {
+            for (size_t i = 0; i < (size_t) total * FF; ++i) {
+                const float g = strata::kernels::f32_from_f16(h_got[mode][i]);
+                if (!std::isfinite(g)) ++nonfinite[mode];
+                const double df = (double) g - ref_h[i];
+                num[mode][0] += df * df;
+                den[0] += ref_h[i] * ref_h[i];
+                if (mode == 1) max_diff = std::max(max_diff, std::abs((double) g - (double) strata::kernels::f32_from_f16(h_got[0][i])));
+            }
+            for (size_t i = 0; i < (size_t) total * D; ++i) {
+                const float y = y_got[mode][i];
+                if (!std::isfinite(y)) ++nonfinite[mode];
+                const double df = (double) y - ref_y[i];
+                num[mode][1] += df * df;
+                den[1] += ref_y[i] * ref_y[i];
+                if (mode == 1) max_diff = std::max(max_diff, std::abs((double) y - (double) y_got[0][i]));
+            }
+        }
+        const double rl_h[2] = {std::sqrt(num[0][0] / den[0]), std::sqrt(num[1][0] / den[0])};
+        const double rl_y[2] = {std::sqrt(num[0][1] / den[1]), std::sqrt(num[1][1] / den[1])};
+        {   // which tile is off: the largest |V70 - FP64| by the expert's row count (h / y)
+            double worst_h[14] = {}, worst_y[14] = {};
+            for (int e = 0; e < NEXP; ++e) {
+                const int key = e < 13 ? e : 13;
+                for (int r = h_bounds[e]; r < h_bounds[e + 1]; ++r) {
+                    for (int o = 0; o < FF; ++o) {
+                        const double g = (double) strata::kernels::f32_from_f16(h_got[1][(size_t) r * FF + o]);
+                        worst_h[key] = std::max(worst_h[key], std::abs(g - ref_h[(size_t) r * FF + o]));
+                        const double y = (double) y_got[1][(size_t) r * D + o];
+                        worst_y[key] = std::max(worst_y[key], std::abs(y - ref_y[(size_t) r * D + o]));
+                    }
+                }
+            }
+            std::printf("    V70 vs FP64 max|d| by rows (h/y):");
+            for (int k = 0; k < 14; ++k) std::printf(" %d:%.1e/%.1e", k < 13 ? pattern[k] : 1, worst_h[k], worst_y[k]);
+            std::printf("\n");
+            const int rs = h_bounds[6];   // (the 64-row expert: its first row, its first outputs)
+            std::printf("    row %d of the 64-row expert, h[0..3]: V70 %.4f %.4f %.4f %.4f | ref %.4f %.4f %.4f %.4f\n", rs,
+                        (double) strata::kernels::f32_from_f16(h_got[1][(size_t) rs * FF + 0]),
+                        (double) strata::kernels::f32_from_f16(h_got[1][(size_t) rs * FF + 1]),
+                        (double) strata::kernels::f32_from_f16(h_got[1][(size_t) rs * FF + 2]),
+                        (double) strata::kernels::f32_from_f16(h_got[1][(size_t) rs * FF + 3]), ref_h[(size_t) rs * FF + 0],
+                        ref_h[(size_t) rs * FF + 1], ref_h[(size_t) rs * FF + 2], ref_h[(size_t) rs * FF + 3]);
+        }
+        CHECK(nonfinite[0] == 0 && nonfinite[1] == 0, "set V70 %s: non-finite outputs (WMMA %d, V70 %d)", iq::name(type), nonfinite[0],
+              nonfinite[1]);
+        CHECK(rl_h[0] < 1e-3 && rl_h[1] < 1e-3, "set V70 %s: h rel_l2 WMMA=%.3e V70=%.3e", iq::name(type), rl_h[0], rl_h[1]);
+        CHECK(rl_y[0] < 1e-3 && rl_y[1] < 1e-3, "set V70 %s: y rel_l2 WMMA=%.3e V70=%.3e", iq::name(type), rl_y[0], rl_y[1]);
+        std::printf("  [GPU set V70 %s, %d rows in %d experts] h: WMMA rel_l2=%.2e V70 rel_l2=%.2e | y: WMMA rel_l2=%.2e V70 rel_l2=%.2e | "
+                    "V70 vs WMMA max|d|=%.2e PASS\n",
+                    iq::name(type), total, NEXP, rl_h[0], rl_h[1], rl_y[0], rl_y[1], max_diff);
+        cudaFree(d_blob); cudaFree(d_b); cudaFree(d_ix); cudaFree(d_xf16); cudaFree(d_h16); cudaFree(d_sy);
+    }
+}
+
+// The Volta tiles against the WMMA tiles on the model's shapes (D = 5120, FF = 2304, 27 experts a call of 80..120 rows each,
+// as a prompt chunk's set): ms a call and TFLOPS, gate / up and down apart.
+void bench_pf_v70() {
+    namespace iq = strata::ds4::gguf::iq;
+    constexpr int D = 5120, FF = 2304, NEXP = 27;
+    std::mt19937 rng(2027);
+    std::uniform_int_distribution<int> bdist(0, 255);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+    int rmin = 80, rmax = 120;   // DS4_PF_BENCH_ROWS=min,max: the experts' row counts (the model's sets average ~100)
+    if (const char* e = std::getenv("DS4_PF_BENCH_ROWS")) std::sscanf(e, "%d,%d", &rmin, &rmax);
+    rmax = std::max(rmax, rmin);
+    std::vector<int> h_bounds(NEXP + 1, 0);
+    for (int e = 0; e < NEXP; ++e) h_bounds[e + 1] = h_bounds[e] + rmin + (int) (rng() % (uint32_t) (rmax - rmin + 1));
+    const int total = h_bounds[NEXP], max_rows = rmax;
+    int* d_b = nullptr;
+    int* d_ix = nullptr;
+    uint16_t *d_xf16 = nullptr, *d_h16 = nullptr;
+    float* d_sy = nullptr;
+    CK(cudaMalloc(&d_b, (size_t) (NEXP + 1) * sizeof(int)));
+    CK(cudaMalloc(&d_ix, (size_t) total * sizeof(int)));
+    CK(cudaMalloc(&d_xf16, (size_t) total * D * sizeof(uint16_t)));
+    CK(cudaMalloc(&d_h16, (size_t) total * FF * sizeof(uint16_t)));
+    CK(cudaMalloc(&d_sy, (size_t) total * D * sizeof(float)));
+    std::vector<int> h_ix(total);
+    std::iota(h_ix.begin(), h_ix.end(), 0);
+    CK(cudaMemcpy(d_b, h_bounds.data(), (size_t) (NEXP + 1) * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_ix, h_ix.data(), (size_t) total * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cudaMemset(d_xf16, 0x3c, (size_t) total * D * sizeof(uint16_t)));   // (0x3c3c: FP16 ~1.06)
+    CK(cudaMemset(d_h16, 0x3c, (size_t) total * FF * sizeof(uint16_t)));
+    cudaEvent_t ev0, ev1;
+    CK(cudaEventCreate(&ev0));
+    CK(cudaEventCreate(&ev1));
+
+    for (int type : {iq::kQ1_0, iq::kIQ1_S}) {
+        const bool q10 = type == iq::kQ1_0;
+        const int bv = q10 ? 128 : 256, bb = q10 ? 18 : 50;
+        const size_t gu_rb = (size_t) (D / bv) * bb, dn_rb = (size_t) (FF / bv) * bb;
+        const size_t sz_w1 = (size_t) FF * gu_rb, sz_w3 = sz_w1, sz_w2 = (size_t) D * dn_rb;
+        const size_t off_w1 = 0;
+        const size_t off_w3 = (sz_w1 + 255u) & ~255u;
+        const size_t off_w2 = (off_w3 + sz_w3 + 255u) & ~255u;
+        const size_t stride = (off_w2 + sz_w2 + 255u) & ~255u;
+        std::vector<uint8_t> h_w(stride, 0);
+        auto fill = [&](size_t off, size_t bytes) {
+            for (size_t p = 0; p < bytes; p += (size_t) bb) {
+                const uint16_t dh = strata::kernels::f16_from_f32(fdist(rng) * (q10 ? 0.25f : 0.2f));
+                std::memcpy(h_w.data() + off + p, &dh, 2);
+                for (int i = 2; i < bb; ++i) h_w[off + p + (size_t) i] = (uint8_t) bdist(rng);
+            }
+        };
+        fill(off_w1, sz_w1);
+        fill(off_w3, sz_w3);
+        fill(off_w2, sz_w2);
+        uint8_t* d_wb = nullptr;
+        CK(cudaMalloc(&d_wb, stride * NEXP));
+        for (int e = 0; e < NEXP; ++e) CK(cudaMemcpy(d_wb + (size_t) e * stride, h_w.data(), stride, cudaMemcpyHostToDevice));
+
+        iq::SetArgs sa{};
+        sa.wbase = d_wb;
+        sa.stride = stride;
+        sa.tr[0] = off_w1;
+        sa.tr[1] = off_w3;
+        sa.tr[2] = off_w2;
+        sa.bounds = d_b;
+        sa.row0 = 0;
+        sa.max_rows = max_rows;
+        sa.n_exp = NEXP;
+        sa.n_embd = D;
+        sa.n_ff = FF;
+        sa.limit = 7.0f;
+        sa.xf16 = d_xf16;
+        sa.idx = d_ix;
+        sa.ldx = D;
+        sa.h = d_h16;
+        sa.ldo = FF;
+        sa.tg = type;
+        sa.td = type;
+        iq::SetArgs sd = sa;
+        sd.xh = d_h16;
+        sd.ldx = FF;
+        sd.y = d_sy;
+        sd.ldo = D;
+
+        for (int mode : {0, 1}) {
+            iq::pf_v70_force(mode);
+            for (int i = 0; i < 3; ++i) {
+                iq::set_gate_up(sa, nullptr);
+                iq::set_down(sd, nullptr);
+            }
+            CK(cudaDeviceSynchronize());
+            constexpr int ITERS = 20;
+            CK(cudaEventRecord(ev0));
+            for (int i = 0; i < ITERS; ++i) iq::set_gate_up(sa, nullptr);
+            CK(cudaEventRecord(ev1));
+            CK(cudaEventSynchronize(ev1));
+            float ms_gu = 0.0f;
+            CK(cudaEventElapsedTime(&ms_gu, ev0, ev1));
+            CK(cudaEventRecord(ev0));
+            for (int i = 0; i < ITERS; ++i) iq::set_down(sd, nullptr);
+            CK(cudaEventRecord(ev1));
+            CK(cudaEventSynchronize(ev1));
+            float ms_dn = 0.0f;
+            CK(cudaEventElapsedTime(&ms_dn, ev0, ev1));
+            const double gu_ms = ms_gu / ITERS, dn_ms = ms_dn / ITERS;
+            const double gu_fl = (double) total * 2.0 * FF * D * 2.0, dn_fl = (double) total * D * FF * 2.0;
+            std::printf("  [Prefill %s 27exp x %d..%d rows | PF_EXP_V70=%d] gu=%.3f ms (%.2f TFLOPS)  dn=%.3f ms (%.2f TFLOPS)  "
+                        "tot=%.3f ms (%.2f TFLOPS)\n",
+                        iq::name(type), rmin, rmax, mode, gu_ms, gu_fl / (gu_ms * 1e9), dn_ms, dn_fl / (dn_ms * 1e9), gu_ms + dn_ms,
+                        (gu_fl + dn_fl) / ((gu_ms + dn_ms) * 1e9));
+        }
+        iq::pf_v70_force(-1);
+        cudaFree(d_wb);
+    }
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    cudaFree(d_b); cudaFree(d_ix); cudaFree(d_xf16); cudaFree(d_h16); cudaFree(d_sy);
+}
+
 // The router's weights in BF16 (the pack keeps ffn.gate_inp as BF16, 384 x 5120): gemv_bf16 on the BF16 bits must be
 // gemv_f32 on the same weights widened to F32, bit for bit, at every T; and the chunk path's gate - cuBLAS on a scratch
 // the BF16 weights were widened into - must be cuBLAS on the F32 weights themselves.
@@ -1583,10 +1924,13 @@ int main(int argc, char** argv) {
     }
     std::printf("Running strata-dsv41 GPU Q1_0 + Q5_K + WMMA + 3-format Engram tests...\n");
     if (!only_attn) {
+        // (the set tests drive the GEMM tiles at every row count: without this the light kernels take the experts of 16 rows or fewer)
+        setenv("STRATA_DS4_NO_LIGHT", "1", 1);
         test_cuda_q10();
         test_cuda_engram_3formats();
         test_cuda_q5k_and_wmma();
         test_cuda_iq1s_iq1m_q6k();
+        test_pf_v70_set();
         test_router_bf16();
     }
     test_sparse_attn_partial_tile_finite();
@@ -1597,7 +1941,10 @@ int main(int argc, char** argv) {
     }
     std::printf("ALL ds4_q10_cuda_test CHECKS PASSED!\n");
     if (do_bench) {
-        if (!only_attn) bench_q10_1214();
+        if (!only_attn) {
+            bench_q10_1214();
+            bench_pf_v70();
+        }
         bench_sparse_attn_v70();
     }
     return 0;

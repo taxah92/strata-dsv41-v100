@@ -3436,6 +3436,10 @@ void dn_ne(const Args& a, int groups, int ne, cudaStream_t s) {
     else if (ne <= 8) launch_dn<T, 8>(a, groups, s);
     else launch_dn<T, 16>(a, groups, s);
 }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+#include "ds4_pf_v70.cuh"   // the Volta mma.m8n8k4 expert prefill tiles (step 3.2 of docs/PLAN-VOLTA.md)
+#endif
+
 template <int T, bool GU>
 void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
     if (tc_ok()) {
@@ -3446,6 +3450,13 @@ void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
             launch_set_mma<T, GU>(a, s);
             return;
         }
+#if !defined(STRATA_USE_HIP)
+        if (x16_vec && pf_exp_v70_mode() != 0 && pf70_type<T>() && (GU ? a.n_embd : a.n_ff) % kPfStage == 0 &&
+            (GU ? a.n_ff % 32 : a.n_embd % 64) == 0) {
+            pf70_launch<T, GU>(a, s);
+            return;
+        }
+#endif
 #endif
         strata_ds4_launch(set_tc_kernel<T, GU>, grid, kThreads, 0, s, a);
         return;
@@ -4660,6 +4671,31 @@ void f16_to_f32(const uint16_t* src, int lds, float* dst, int ldd, int rows, int
 
 int default_fat_rows() {
     return iq_arch_tune().fat_rows_def;
+}
+
+// The Volta (sm_70) mma.m8n8k4 expert prefill tiles (ds4_pf_v70.cuh).
+// STRATA_DS4_PF_EXP_V70: 0 off, 1 on; default: off (measured on the engine: +1 % prefill with the busy experts left to the
+// FP16 GEMMs, +2.3 % with STRATA_DS4_PF_EXP_V70_FAT=1 - inside the run-to-run spread, so the kernels are opt-in).
+// STRATA_DS4_PF_EXP_V70_FAT=1: they take the busy experts too (DS4_FAT_ROWS rows or more) and the caller's FP16 GEMMs
+// leave them alone (default 0: the GEMMs keep them).
+static std::atomic<int> g_pf_v70_forced{-1};
+int pf_exp_v70_mode() {
+    const int f = g_pf_v70_forced.load(std::memory_order_relaxed);
+    if (f >= 0) return f;
+    static const int mode = [] {
+        if (const char* e = std::getenv("STRATA_DS4_PF_EXP_V70")) return std::atoi(e) != 0 ? 1 : 0;
+        return 0;
+    }();
+    return mode;
+}
+void pf_v70_force(int mode) { g_pf_v70_forced.store(mode, std::memory_order_relaxed); }
+bool pf_exp_v70_ok(int type) { return type == kQ1_0 || type == kIQ1_S; }
+bool pf_exp_v70_fat() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("STRATA_DS4_PF_EXP_V70_FAT")) return std::atoi(e) != 0;
+        return false;
+    }();
+    return on && pf_exp_v70_mode() != 0;
 }
 
 bool device_is_gb10() {

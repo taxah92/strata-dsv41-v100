@@ -150,6 +150,15 @@ bool use_wmma_dense_gemm();
 bool use_fp32_dense_gemm();
 void f16_to_f32(const uint16_t* src, int lds, float* dst, int ldd, int rows, int cols, cudaStream_t s);
 int default_fat_rows();
+/// The Volta (sm_70) mma.m8n8k4 expert prefill tiles (ds4_pf_v70.cuh): 0 off, 1 on.  STRATA_DS4_PF_EXP_V70, default: on sm_70.
+int pf_exp_v70_mode();
+/// Test hook: -1 the default, 0 off (the WMMA tiles), 1 on.
+void pf_v70_force(int mode);
+/// Whether the Volta tiles take a type (gate / up or down).
+bool pf_exp_v70_ok(int type);
+/// Whether the Volta tiles take the busy experts too (DS4_FAT_ROWS rows or more) instead of the caller's FP16 GEMMs.
+/// STRATA_DS4_PF_EXP_V70_FAT=1 (default 0).
+bool pf_exp_v70_fat();
 bool device_is_gb10();
 bool gemm_f16_f32_wmma(const uint16_t* w16, int ldw, const uint16_t* x16, int ldx,
                        float* y, int ldy, int rows, int nc, int k, float beta, cudaStream_t s);
