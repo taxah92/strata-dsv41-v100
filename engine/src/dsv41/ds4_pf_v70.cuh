@@ -36,6 +36,11 @@
 // XORs a byte of signs) instead of the mask arithmetic (21 operations a byte; a global copy of the table measured
 // slower, its 1024 random LDG.128 a CTA a stage thrash the L1).  STRATA_DS4_PF_V70_IQ_SMEM=1: IQ1_S's selectors from a
 // 16 KB shared-memory copy of g_mma_iq1_sel (the BMT=128 tile only: the narrower tiles would lose their second CTA).
+// STRATA_DS4_PF_V70_TILE=1: the wide tiles (set_v70_wide_kernel) instead of the ones above (the default until they are
+// measured): a warp's tile grows from 32x32 to 64 rows x 32 or 64 entries, so a thread keeps 8 or 16 independent
+// accumulators instead of 4.  The m8n8k4 accumulators of one thread form chains (one update a k step each), and a
+// scheduler can only fill its tensor pipe with enough chains in flight: the narrow tiles measure 27 % (BMT=32) and
+// 36 % (BMT=64) of the FP16 peak - the two numbers fit one latency (~180 cycles an mma) at 6 and 8 chains a scheduler.
 #pragma once
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
@@ -310,13 +315,13 @@ __global__ void __launch_bounds__(BMT == 128 ? 256 : 128, BMT == 128 ? 1 : (BMT 
     }
     load_w(0);
     load_a(0);
+    if constexpr ((Q10S && T == kQ1_0) || (IQS && T == kIQ1_S)) __syncthreads();   // (the tables above, before the stores that read them)
     store_w();
     store_a();
     __syncthreads();
     for (int st = 0; st < ns; ++st) {
         if (st + 1 < ns) {
             load_w(st + 1);
-            load_a(st + 1);
         }
 #pragma unroll 1
         for (int blk = 0; blk < 4; ++blk) {
@@ -336,6 +341,7 @@ __global__ void __launch_bounds__(BMT == 128 ? 256 : 128, BMT == 128 ? 1 : (BMT 
             }
         }
         if (st + 1 < ns) {
+            load_a(st + 1);   // (after the products: the registers of a 4x4 tile are 128 + the fragments; the decode covers the latency)
             __syncthreads();
             store_w();
             store_a();
@@ -378,6 +384,297 @@ __global__ void __launch_bounds__(BMT == 128 ? 256 : 128, BMT == 128 ? 1 : (BMT 
 #endif
 }
 
+// -------------------------------------------------------------------------------------------------------------------
+// The wide tiles.  128 threads a CTA, RW weight rows x BMT entries, K in stages of 64 values:
+//   - 256 rows x 32 entries  (4 warps 4x1 of 64 rows x 32 entries, 4x2 fragments): the 1..32-row tail;
+//   - 256 rows x 64 entries  (4 warps 4x1 of 64 rows x 64 entries, 4x4 fragments): the whole 64s;
+//   - 128 rows x 128 entries (4 warps 2x2 of 64 rows x 64 entries, 4x4 fragments): the experts of 97 rows or more.
+// gate / up: the rows are RW/2 gate features and the same RW/2 up features; down: RW features.  Shared memory: the
+// weights and the activations in 72-half rows (144 B, 16-byte aligned) in slot order (pf70_slot): a phase of a warp's
+// LDS.128 reads 8 rows 144 B apart (9 chunks of 16 B: 0, 9, 18, 27, 4, 13, 22, 31 mod 32 - no bank conflict), where the
+// plain order would put the rows 0..3 and 8..11 of a phase on the same banks.  41.5 / 46.1 / 36.9 KB: 2 CTAs an SM.
+constexpr int kPfStage2 = 64;  // k values a stage of the wide tiles
+constexpr int kPfLdH2 = 72;    // halves a shared row of the wide tiles
+
+__host__ __device__ __forceinline__ int pf70_slot(int r) {
+    return (r & 3) + 4 * ((r >> 3) & 1) + 8 * ((r >> 2) & 1) + 16 * (r >> 4);
+}
+
+template <int RW, int BMT, bool Q10S, bool IQS>
+constexpr size_t pf70_smem2() {
+    return (size_t) (RW + BMT) * kPfLdH2 * sizeof(__half) + (Q10S ? 4096u : 0u) + (IQS ? 16384u : 0u);
+}
+
+bool pf70_wide_mode() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DS4_PF_V70_TILE");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    return on;
+}
+
+// NT threads, RW weight rows x BMT entries; a warp's tile is 16 NA rows x 16 NB entries (NA x NB independent accumulators)
+template <int T, bool GATE_UP, int NT, int RW, int BMT, int NA, int NB, int MINCTA, bool Q10S, bool IQS>
+__global__ void __launch_bounds__(NT, MINCTA) set_v70_wide_kernel(const SetArgs a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    static_assert(RW == 128 || RW == 256, "RW");
+    static_assert(BMT == 32 || BMT == 64 || BMT == 128, "BMT");
+    static_assert(!IQS || BMT == 128, "the IQ1_S table costs the narrower tiles their second CTA");
+    constexpr int NW = NT / 32;
+    constexpr int RG = RW / (16 * NA);   // warp row groups
+    constexpr int CG = BMT / (16 * NB);  // warp column groups
+    static_assert(RG * CG == NW, "NT");
+    constexpr int WCOL = 16 * NB;        // entries a warp
+    constexpr int kTt = NT >= RW ? NT / RW : 1;   // threads a weight row
+    constexpr int kRt = RW >= NT ? RW / NT : 1;   // weight rows a thread
+    constexpr int P = 2 / kTt;                     // sub-blocks of a row a thread decodes a stage
+    static_assert(P == 1 || P == 2, "P");
+    constexpr int kAt = NT / BMT;         // threads an entry
+    constexpr int kAh = kPfStage2 / kAt;  // halves of an entry's stage a thread loads
+    constexpr int kEp = BMT / NW;         // entries a warp writes
+    constexpr int FS = BMT + 1;           // the epilogue's staging: RPP rows x FS floats a pass
+    constexpr int PASSES = (RW * FS * (int) sizeof(float) <= (int) pf70_smem2<RW, BMT, false, false>()) ? 1 : 2;
+    constexpr int RPP = RW / PASSES;      // rows a pass
+    constexpr int RPPg = RPP / 2;         // (gate / up: the gate rows of a pass and the same up rows)
+    constexpr int LDH = kPfLdH2;
+    constexpr int kHalfRows = RW / 2;     // gate (or up) rows a CTA
+    extern __shared__ __align__(128) unsigned char dsmem[];
+    __half* const s_w = reinterpret_cast<__half*>(dsmem);   // [RW][LDH] in slot order
+    __half* const s_a = s_w + RW * LDH;                     // [BMT][LDH] in slot order
+    uint4* const s_q10 = reinterpret_cast<uint4*>(dsmem + (size_t) (RW + BMT) * LDH * sizeof(__half));   // [256] (Q10S)
+    uint2* const s_iq = reinterpret_cast<uint2*>(s_q10 + (Q10S ? 256 : 0));                              // [2048] (IQS)
+
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int e = (int) blockIdx.z;
+    const int lo = a.bounds[e] - a.row0, hi = a.bounds[e + 1] - a.row0;
+    const int tot = hi - lo;
+    if (tot <= a.skip_le || (a.skip_ge > 0 && tot >= a.skip_ge)) return;   // (uniform)
+    int n128, n64, n32;
+    pf70_partition(tot, n128, n64, n32);
+    int r0, nr;
+    if constexpr (BMT == 128) {
+        if (n128 <= 0) return;
+        r0 = lo + (int) blockIdx.x * 128;
+        if (r0 >= lo + n128) return;
+        nr = min(128, lo + n128 - r0);
+    } else if constexpr (BMT == 64) {
+        if (n64 <= 0) return;
+        const int base = lo + n128;
+        r0 = base + (int) blockIdx.x * 64;
+        if (r0 >= base + n64) return;
+        nr = min(64, base + n64 - r0);
+    } else {
+        if (n32 <= 0) return;
+        r0 = lo + n128 + n64;
+        nr = n32;
+    }
+
+    const int K = GATE_UP ? a.n_embd : a.n_ff;
+    const int ns = K / kPfStage2;
+    const size_t rb = row_bytes_t<T>(K);
+    const uint8_t* const blob = a.wbase + (size_t) e * a.stride;
+    const int c0 = (int) blockIdx.y * (GATE_UP ? kHalfRows : RW);
+
+    // the weight rows a thread decodes (kTt threads a row when there are more threads than rows)
+    const int tr0 = kTt == 1 ? kRt * tid : tid / kTt, s0 = kTt == 1 ? 0 : tid % kTt;
+    const uint8_t* row_w[kRt];
+#pragma unroll
+    for (int j = 0; j < kRt; ++j) {
+        const int r = tr0 + j;
+        if constexpr (GATE_UP) row_w[j] = blob + a.tr[r >= kHalfRows ? 1 : 0] + (size_t) (c0 + (r & (kHalfRows - 1))) * rb;
+        else row_w[j] = blob + a.tr[2] + (size_t) (c0 + r) * rb;
+    }
+
+    // the activations: an entry's 64 halves a stage, kAt threads an entry
+    const int ea = tid / kAt, hf = tid % kAt;
+    const int sr = ea < nr ? (GATE_UP ? a.idx[r0 + ea] : (r0 + ea)) : -1;
+    const uint16_t* const x16 = GATE_UP ? a.xf16 : a.xh;
+
+    // the raw bytes of the next stage, read while the current one multiplies
+    uint32_t w_d[kRt], w_s[kRt][2], w_q[kRt][2];
+    auto load_w = [&](int st) {
+        if constexpr (T == kQ1_0) {   // a block of 128 values: fp16 d, 16 bytes of signs; a stage is 8 of them
+#pragma unroll
+            for (int j = 0; j < kRt; ++j) {
+                const uint8_t* b = row_w[j] + (size_t) (st >> 1) * 18;
+                w_d[j] = *(const uint16_t*) b;
+#pragma unroll
+                for (int s = 0; s < P; ++s) w_s[j][s] = ld2(b + 2 + 8 * (st & 1) + 4 * (s0 + s));
+            }
+        } else {   // IQ1_S: 256 values a block, a stage is a quarter of one: d, qs[32], qh[8] u16
+#pragma unroll
+            for (int j = 0; j < kRt; ++j) {
+                const uint8_t* b = row_w[j] + (size_t) (st >> 2) * 50;
+                w_d[j] = *(const uint16_t*) b;
+#pragma unroll
+                for (int s = 0; s < P; ++s) {
+                    const int ib = 2 * (st & 3) + s0 + s;
+                    w_s[j][s] = ld2(b + 2 + 4 * ib);
+                    w_q[j][s] = *(const uint16_t*) (b + 34 + 2 * ib);
+                }
+            }
+        }
+    };
+    uint4 ax[kAh / 8];
+    auto load_a = [&](int st) {
+        if (sr < 0) return;
+        const uint16_t* p = x16 + (size_t) sr * a.ldx + (size_t) st * kPfStage2 + hf * kAh;
+#pragma unroll
+        for (int j = 0; j < kAh / 8; ++j) ax[j] = *reinterpret_cast<const uint4*>(p + 8 * j);   // (8 halves a uint4)
+    };
+    // ... and what they decode to (FP16, 8 halves a store: the 72-half rows are 16-byte aligned)
+    auto store_w = [&]() {
+#pragma unroll
+        for (int j = 0; j < kRt; ++j) {
+            uint4* dst = reinterpret_cast<uint4*>(s_w + pf70_slot(tr0 + j) * LDH);
+            if constexpr (T == kQ1_0) {
+                const uint32_t d2 = w_d[j] | (w_d[j] << 16);
+#pragma unroll
+                for (int s = 0; s < P; ++s) {
+                    const uint32_t bits = w_s[j][s];
+#pragma unroll
+                    for (int jb = 0; jb < 4; ++jb) {
+                        uint4 m;
+                        if constexpr (Q10S) m = s_q10[(bits >> (8 * jb)) & 0xffu];
+                        else m = pf70_q10_masks((bits >> (8 * jb)) & 0xffu);
+                        uint4 v;
+                        v.x = d2 ^ m.x;
+                        v.y = d2 ^ m.y;
+                        v.z = d2 ^ m.z;
+                        v.w = d2 ^ m.w;
+                        dst[4 * (s0 + s) + jb] = v;
+                    }
+                }
+            } else {
+                const float df = __half2float(__ushort_as_half((uint16_t) w_d[j]));
+#pragma unroll
+                for (int s = 0; s < P; ++s) {
+                    const uint32_t qs = w_s[j][s], qh = w_q[j][s];
+                    const float dl = df * (float) (2 * (int) ((qh >> 12) & 7u) + 1) * 0.125f;
+                    uint32_t h01, h22;
+                    pf70_iq1_palette_dl(dl, (qh & 0x8000u) != 0, h01, h22);
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        const uint32_t idx = ((qs >> (8 * l)) & 0xffu) | (((qh >> (3 * l)) & 7u) << 8);
+                        const uint2 sel = IQS ? s_iq[idx] : __ldg(&g_mma_iq1_sel[idx]);
+                        dst[4 * (s0 + s) + l] = pf70_apply_sel2(h01, h22, sel);
+                    }
+                }
+            }
+        }
+    };
+    auto store_a = [&]() {
+        uint4* dst = reinterpret_cast<uint4*>(s_a + pf70_slot(ea) * LDH + hf * kAh);
+#pragma unroll
+        for (int j = 0; j < kAh / 8; ++j) dst[j] = sr >= 0 ? ax[j] : make_uint4(0u, 0u, 0u, 0u);
+    };
+
+    // the warp's tile and its threads' places in the m8n8k4 fragments
+    const int qp = (lane & 15) >> 2, tl = (lane & 3) + 4 * (lane >> 4), gg = lane & 3, hh = lane >> 4;
+    const int wr0 = 16 * NA * (warp / CG), wc0 = WCOL * (warp % CG);
+    const __half* a_row[NA];
+#pragma unroll
+    for (int ai = 0; ai < NA; ++ai) a_row[ai] = s_w + pf70_slot(wr0 + 16 * ai + 8 * (qp & 1) + tl) * LDH;
+    const __half* b_col[NB];
+#pragma unroll
+    for (int bi = 0; bi < NB; ++bi) b_col[bi] = s_a + pf70_slot(wc0 + 16 * bi + 8 * (qp >> 1) + tl) * LDH;
+    float acc[NA][NB][8];
+#pragma unroll
+    for (int ai = 0; ai < NA; ++ai)
+#pragma unroll
+        for (int bi = 0; bi < NB; ++bi)
+#pragma unroll
+            for (int k = 0; k < 8; ++k) acc[ai][bi][k] = 0.0f;
+
+    if constexpr (Q10S && T == kQ1_0) {
+        for (int i = tid; i < 256; i += NT) s_q10[i] = g_pf70_q10_sel[i];
+    }
+    if constexpr (IQS && T == kIQ1_S) {
+        for (int i = tid; i < 2048; i += NT) s_iq[i] = g_mma_iq1_sel[i];
+    }
+    load_w(0);
+    load_a(0);
+    __syncthreads();   // (the tables above, before the stores that read them)
+    store_w();
+    store_a();
+    __syncthreads();
+    for (int st = 0; st < ns; ++st) {
+        if (st + 1 < ns) {
+            load_w(st + 1);
+            load_a(st + 1);
+        }
+#pragma unroll
+        for (int k = 0; k < kPfStage2 / 4; ++k) {   // 4 halves a thread and a fragment (LDS.64: the registers of a 4x4 tile)
+            uint2 af[NA], bf[NB];
+#pragma unroll
+            for (int ai = 0; ai < NA; ++ai) af[ai] = *reinterpret_cast<const uint2*>(a_row[ai] + 4 * k);
+#pragma unroll
+            for (int bi = 0; bi < NB; ++bi) bf[bi] = *reinterpret_cast<const uint2*>(b_col[bi] + 4 * k);
+#pragma unroll
+            for (int ai = 0; ai < NA; ++ai)
+#pragma unroll
+                for (int bi = 0; bi < NB; ++bi) pf70_mma(acc[ai][bi], af[ai], bf[bi]);
+        }
+        if (st + 1 < ns) {
+            __syncthreads();
+            store_w();
+            store_a();
+        }
+        __syncthreads();
+    }
+
+    // the sums through the weights' shared memory: F[stage row * FS + entry] (bank = row + entry mod 32: 32 threads, 32 banks).
+    // A pass stages RPP rows (gate / up: RPPg gate rows and the same RPPg up rows), a row's place being its place in the pass.
+    float* const F = reinterpret_cast<float*>(s_w);
+#pragma unroll
+    for (int ps = 0; ps < PASSES; ++ps) {
+#pragma unroll
+        for (int ai = 0; ai < NA; ++ai) {   // (a fragment's 16 rows lie in one pass: uniform over the warp)
+            const int r16 = wr0 + 16 * ai;
+            if (PASSES == 1 || (GATE_UP ? (r16 % kHalfRows) / RPPg : r16 / RPP) == ps) {
+#pragma unroll
+                for (int bi = 0; bi < NB; ++bi)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int row = r16 + 8 * (qp & 1) + (gg & 1) + (i & 2) + 4 * hh;
+                        const int col = wc0 + 16 * bi + 8 * (qp >> 1) + (i & 4) + (gg & 2) + (i & 1);
+                        const int sr = GATE_UP ? (row < kHalfRows ? row % RPPg : RPPg + ((row - kHalfRows) % RPPg)) : row % RPP;
+                        F[sr * FS + col] = acc[ai][bi][i];
+                    }
+            }
+        }
+        __syncthreads();
+        if constexpr (GATE_UP) {   // h[entry][feature] = FP16 of the clamped SwiGLU of the gate and the up rows
+            for (int j = 0; j < kEp; ++j) {
+                const int el = kEp * warp + j;
+                if (el >= nr) break;   // (uniform)
+#pragma unroll
+                for (int h = 0; h < RPPg / 32; ++h) {
+                    const int f = 32 * h + lane, g = ps * RPPg + f;
+                    const float gv = F[f * FS + el], uv = F[(RPPg + f) * FS + el];
+                    a.h[(size_t) (r0 + el) * a.ldo + (size_t) c0 + g] = __half_as_ushort(__float2half_rn(swiglu(gv, uv, a.limit)));
+                }
+            }
+        } else {   // y[entry][feature] = the sum (F32)
+            for (int j = 0; j < kEp; ++j) {
+                const int el = kEp * warp + j;
+                if (el >= nr) break;   // (uniform)
+                float* y = a.y + (size_t) (r0 + el) * a.ldo + (size_t) c0;
+#pragma unroll
+                for (int h = 0; h < RPP / 32; ++h) {
+                    const int f = 32 * h + lane;
+                    y[ps * RPP + f] = F[f * FS + el];
+                }
+            }
+        }
+        if (ps + 1 < PASSES) __syncthreads();   // (the next pass overwrites F)
+    }
+#else
+    (void) a;
+    __trap();
+#endif
+}
+
 // The set's tiles: BMT=128 for the experts of 97 rows or more, BMT=64 for the whole 64s, BMT=32 for the 1..32-row tail.
 // Every grid covers every expert; a block whose tile the partition left out returns at once.
 template <int T, bool GU, bool Q10S, bool IQS>
@@ -401,6 +698,33 @@ void pf70_launch_tiles(const SetArgs& a, cudaStream_t s) {
     }
 }
 
+// The set's wide tiles: 128 rows x 128 entries (4x4 fragments, 2 CTAs an SM) for the experts of 97 rows or more,
+// 128 rows x 64 entries (2x4, 3 CTAs) for the whole 64s, 256 rows x 32 entries (4x2, 2 CTAs) for the 1..32-row tail.
+template <int T, bool GU, bool Q10S, bool IQS>
+void pf70_launch_wide(const SetArgs& a, cudaStream_t s) {
+    const unsigned nz = (unsigned) a.n_exp;
+    if (a.max_rows >= 97) {   // 36.9 KB (+4 KB, +16 KB)
+        constexpr size_t sm = pf70_smem2<128, 128, Q10S, IQS>();
+        configure_mma_smem<set_v70_wide_kernel<T, GU, 128, 128, 128, 4, 4, 2, Q10S, IQS>, true>(sm);
+        strata_ds4_launch(set_v70_wide_kernel<T, GU, 128, 128, 128, 4, 4, 2, Q10S, IQS>,
+                          dim3((unsigned) ((a.max_rows + 127) / 128), (unsigned) ((GU ? a.n_ff : a.n_embd) / (GU ? 64 : 128)), nz), 128,
+                          sm, s, a);
+    }
+    if (a.max_rows > 32) {   // 27.6 KB (+4 KB)
+        constexpr size_t sm = pf70_smem2<128, 64, Q10S, false>();
+        configure_mma_smem<set_v70_wide_kernel<T, GU, 128, 128, 64, 2, 4, 3, Q10S, false>, true>(sm);
+        strata_ds4_launch(set_v70_wide_kernel<T, GU, 128, 128, 64, 2, 4, 3, Q10S, false>,
+                          dim3((unsigned) ((a.max_rows + 63) / 64), (unsigned) ((GU ? a.n_ff : a.n_embd) / (GU ? 64 : 128)), nz), 128, sm,
+                          s, a);
+    }
+    if (a.max_rows > a.skip_le) {   // 41.5 KB (+4 KB)
+        constexpr size_t sm = pf70_smem2<256, 32, Q10S, false>();
+        configure_mma_smem<set_v70_wide_kernel<T, GU, 128, 256, 32, 4, 2, 2, Q10S, false>, true>(sm);
+        strata_ds4_launch(set_v70_wide_kernel<T, GU, 128, 256, 32, 4, 2, 2, Q10S, false>,
+                          dim3(1u, (unsigned) ((GU ? a.n_ff : a.n_embd) / (GU ? 128 : 256)), nz), 128, sm, s, a);
+    }
+}
+
 template <int T, bool GU>
 void pf70_launch(const SetArgs& a, cudaStream_t s) {
     if constexpr (pf70_type<T>()) {   // (launch_set is instantiated for every type)
@@ -408,6 +732,17 @@ void pf70_launch(const SetArgs& a, cudaStream_t s) {
         if constexpr (T == kQ1_0) ensure_pf70_q10_sel(s);
         const bool qs = T == kQ1_0 && pf70_q10_smem_mode();
         const bool is = T == kIQ1_S && pf70_iq_smem_mode();
+        // the wide tiles take 128 (or 64) features a block: gate / up FF % 128, down D % 256
+        if (pf70_wide_mode() && (GU ? (a.n_ff % 128 == 0 && a.n_embd % 64 == 0) : (a.n_embd % 256 == 0 && a.n_ff % 64 == 0))) {
+            if (qs) {
+                if (is) pf70_launch_wide<T, GU, true, true>(a, s);
+                else pf70_launch_wide<T, GU, true, false>(a, s);
+            } else {
+                if (is) pf70_launch_wide<T, GU, false, true>(a, s);
+                else pf70_launch_wide<T, GU, false, false>(a, s);
+            }
+            return;
+        }
         if (qs) {
             if (is) pf70_launch_tiles<T, GU, true, true>(a, s);
             else pf70_launch_tiles<T, GU, true, false>(a, s);
