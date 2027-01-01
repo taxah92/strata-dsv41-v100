@@ -6,6 +6,7 @@
 #include "ds4_gguf.cuh"
 #include "ds4_iq.cuh"
 #include "ds4_kernels.cuh"
+#include "ds4_attn_v70.cuh"
 #include "ds4_q10_cpu.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
@@ -1344,29 +1345,260 @@ void test_sparse_attn_partial_tile_finite() {
     std::printf("  [PASS] sparse_attn partial-tile finiteness & accuracy (#11671)\n");
 }
 
+static double rel_l2(const std::vector<float>& a, const std::vector<float>& b) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double d = (double) a[i] - (double) b[i];
+        num += d * d;
+        den += (double) b[i] * (double) b[i];
+    }
+    return den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
+}
+
+// Step 4.1 (docs/PLAN-VOLTA.md): the Volta mma.m8n8k4 sparse attention against the scalar kernel it replaces on sm_70.
+// The scalar kernel is the reference (F32); the same inputs go through sparse_attn with the new kernel forced on.
+void test_sparse_attn_v70_parity(bool quick = false, bool rc = false) {   // rc: the new kernel only, no scalar reference (racecheck)
+    namespace attnv70 = strata::ds4::attnv70;
+    int dev = 0, maj = 0, min = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev));
+    CK(cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev));
+    if (maj != 7 || min != 0) {
+        std::printf("  [SKIP] sparse_attn v70 parity (sm_%d%d)\n", maj, min);
+        return;
+    }
+    constexpr int D = 512, WIN = 128, R = 4, KCAP = 512, NROWS = 1024;
+    const size_t row_bytes = strata::ds4::kv_row_bytes(strata::ds4::kKvFp4, D);
+    std::mt19937 rng(20270101);
+    std::uniform_real_distribution<float> uq(-2.0f, 2.0f), us(-5.0f, 5.0f), uw(-3.0f, 3.0f);
+    std::uniform_int_distribution<int> ui(0, NROWS - 1);
+
+    // random packed rows (finite E4M3 scales, 2^-5 .. 2^5) and BF16 window rows: every case reads the same
+    std::vector<uint8_t> h_ckv((size_t) NROWS * row_bytes);
+    for (int r = 0; r < NROWS; ++r) {
+        uint8_t* row = h_ckv.data() + (size_t) r * row_bytes;
+        for (int i = 0; i < 256; ++i) row[i] = (uint8_t) (rng() & 0xff);
+        for (int i = 0; i < 32; ++i) row[256 + i] = (uint8_t) (((rng() & 1) << 7) | ((2 + (int) (rng() % 11)) << 3) | (rng() & 7));
+    }
+    std::vector<uint16_t> h_win((size_t) (WIN + 256) * D);
+    for (auto& w : h_win) {
+        const float f = uw(rng);
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        w = (uint16_t) (u >> 16);
+    }
+    uint8_t* d_ckv = nullptr;
+    uint16_t* d_win = nullptr;
+    CK(cudaMalloc(&d_ckv, h_ckv.size()));
+    CK(cudaMalloc(&d_win, h_win.size() * sizeof(uint16_t)));
+    CK(cudaMemcpy(d_ckv, h_ckv.data(), h_ckv.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_win, h_win.data(), h_win.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+
+    const int Ts[] = {16, 17, 31, 32, 64, 129};
+    const int Hs[] = {16, 64};
+    const long long P0[] = {0, 3, 127, 5000};   // n_sel 0..32 / 1..33 / 32..64 / 512 (kcap), n_win 1..T / 4..T+3 / 128 / 128
+    const int nT = quick ? 1 : 6, nH = quick ? 1 : 2, nP = quick ? 1 : 4;   // --quick: T = 129, H = 64, p0 = 5000 (the widest case)
+    const float scale = 1.0f / std::sqrt((float) D);
+    int ncase = 0, bad = 0;
+    double worst2 = 0.0, worst1 = 0.0;
+    for (int iT = 0; iT < nT; ++iT)
+        for (int iH = 0; iH < nH; ++iH)
+            for (int iP = 0; iP < nP; ++iP) {
+                const int T = Ts[quick ? 5 : iT], H = Hs[quick ? 1 : iH];
+                const long long p0 = P0[quick ? 3 : iP];
+                const size_t n = (size_t) T * H * D;
+                std::vector<float> h_q(n), h_sink(H), ref(n), got(n);
+                for (auto& x : h_q) x = uq(rng);
+                for (auto& x : h_sink) x = us(rng);
+                std::vector<int> h_sel((size_t) T * KCAP);
+                for (auto& x : h_sel) x = ui(rng);   // duplicates included
+                float *d_q = nullptr, *d_sink = nullptr, *d_ref = nullptr, *d_out = nullptr;
+                int* d_sel = nullptr;
+                CK(cudaMalloc(&d_q, n * sizeof(float)));
+                CK(cudaMalloc(&d_sink, h_sink.size() * sizeof(float)));
+                CK(cudaMalloc(&d_ref, n * sizeof(float)));
+                CK(cudaMalloc(&d_out, n * sizeof(float)));
+                CK(cudaMalloc(&d_sel, h_sel.size() * sizeof(int)));
+                CK(cudaMemcpy(d_q, h_q.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(d_sink, h_sink.data(), h_sink.size() * sizeof(float), cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(d_sel, h_sel.data(), h_sel.size() * sizeof(int), cudaMemcpyHostToDevice));
+                strata::ds4::AttnRows ar{};
+                ar.gen = 1;
+                ar.p0 = p0;
+                ar.t0 = 0;
+                ar.win = WIN;
+                ar.R = R;
+                ar.kcap = KCAP;
+                auto run = [&](int mode, float* dst) {
+                    attnv70::mode_override() = mode;   // 0 scalar, 2 single halves, 3 hi + lo
+                    CK(cudaMemset(dst, 0x7f, n * sizeof(float)));
+                    strata::ds4::sparse_attn(d_q, d_win, d_ckv, d_sel, KCAP, ar, d_sink, H, D, T, scale, dst, 0,
+                                             strata::ds4::kKvFp4, 0, nullptr);
+                    CK(cudaDeviceSynchronize());
+                    CK(cudaMemcpy(got.data(), dst, n * sizeof(float), cudaMemcpyDeviceToHost));
+                };
+                if (rc) {   // (racecheck: exercise both modes of the new kernel, skip the slow scalar reference and the checks)
+                    run(3, d_out);
+                    run(2, d_out);
+                    ++ncase;
+                    cudaFree(d_q);
+                    cudaFree(d_sink);
+                    cudaFree(d_ref);
+                    cudaFree(d_out);
+                    cudaFree(d_sel);
+                    continue;
+                }
+                run(0, d_ref);
+                ref = got;
+                run(3, d_out);
+                const double e2 = rel_l2(got, ref);
+                int nonfinite = 0;
+                for (float v : got) nonfinite += !std::isfinite(v);
+                CHECK(nonfinite == 0, "sparse_attn v70 hi+lo T=%d H=%d p0=%lld: %d nonfinite", T, H, p0, nonfinite);
+                CHECK(e2 < 5e-6, "sparse_attn v70 hi+lo T=%d H=%d p0=%lld: rel_l2 %.3e (want < 5e-6)", T, H, p0, e2);
+                run(2, d_out);
+                const double e1 = rel_l2(got, ref);
+                nonfinite = 0;
+                for (float v : got) nonfinite += !std::isfinite(v);
+                CHECK(nonfinite == 0, "sparse_attn v70 single T=%d H=%d p0=%lld: %d nonfinite", T, H, p0, nonfinite);
+                CHECK(e1 < 5e-3, "sparse_attn v70 single T=%d H=%d p0=%lld: rel_l2 %.3e (want < 5e-3)", T, H, p0, e1);
+                bad += nonfinite;
+                worst2 = std::max(worst2, e2);
+                worst1 = std::max(worst1, e1);
+                ++ncase;
+                cudaFree(d_q);
+                cudaFree(d_sink);
+                cudaFree(d_ref);
+                cudaFree(d_out);
+                cudaFree(d_sel);
+            }
+    attnv70::mode_override() = -1;
+    cudaFree(d_ckv);
+    cudaFree(d_win);
+    std::printf("  [GPU sparse_attn v70] %d cases vs the scalar kernel, worst rel_l2: hi+lo %.3e (< 5e-6), single %.3e (< 5e-3)%s\n",
+                ncase, worst2, worst1, bad == 0 ? " PASS" : " FAIL");
+}
+
+// The same kernel on a prompt-sized shape (--bench): T queries of a chunk at p0, 64 heads, 128 window rows + 512 selected.
+void bench_sparse_attn_v70() {
+    namespace attnv70 = strata::ds4::attnv70;
+    int dev = 0, maj = 0, min = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev));
+    CK(cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev));
+    if (maj != 7 || min != 0) return;
+    constexpr int D = 512, H = 64, WIN = 128, KCAP = 512, NROWS = 2048;
+    const size_t row_bytes = strata::ds4::kv_row_bytes(strata::ds4::kKvFp4, D);
+    int T = 8192;
+    float *d_q = nullptr, *d_out = nullptr;
+    while (T > 1024 && (cudaMalloc(&d_q, (size_t) T * H * D * sizeof(float)) != cudaSuccess ||
+                        cudaMalloc(&d_out, (size_t) T * H * D * sizeof(float)) != cudaSuccess)) {
+        (void) cudaGetLastError();
+        if (d_q) cudaFree(d_q);
+        if (d_out) cudaFree(d_out);
+        d_q = d_out = nullptr;
+        T /= 2;
+    }
+    std::vector<float> h_q((size_t) T * H * D);
+    for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = (float) ((i * 2654435761u) & 0xffffu) / 32768.0f - 1.0f;
+    CK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
+    std::vector<uint8_t> h_ckv((size_t) NROWS * row_bytes);
+    std::mt19937 rng(41);
+    for (int r = 0; r < NROWS; ++r) {
+        uint8_t* row = h_ckv.data() + (size_t) r * row_bytes;
+        for (int i = 0; i < 256; ++i) row[i] = (uint8_t) (rng() & 0xff);
+        for (int i = 0; i < 32; ++i) row[256 + i] = (uint8_t) (((rng() & 1) << 7) | ((2 + (int) (rng() % 11)) << 3) | (rng() & 7));
+    }
+    std::vector<uint16_t> h_win((size_t) (WIN + T) * D, 0x3c00u);   // at p0 >= win query ta reads the rows ta + 1 .. ta + WIN
+    std::vector<int> h_sel((size_t) T * KCAP);
+    for (auto& x : h_sel) x = (int) (rng() % NROWS);
+    std::vector<float> h_sink(H, 0.0f);
+    uint8_t* d_ckv = nullptr;
+    uint16_t* d_win = nullptr;
+    int* d_sel = nullptr;
+    float* d_sink = nullptr;
+    CK(cudaMalloc(&d_ckv, h_ckv.size()));
+    CK(cudaMalloc(&d_win, h_win.size() * sizeof(uint16_t)));
+    CK(cudaMalloc(&d_sel, h_sel.size() * sizeof(int)));
+    CK(cudaMalloc(&d_sink, h_sink.size() * sizeof(float)));
+    CK(cudaMemcpy(d_ckv, h_ckv.data(), h_ckv.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_win, h_win.data(), h_win.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_sel, h_sel.data(), h_sel.size() * sizeof(int), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_sink, h_sink.data(), h_sink.size() * sizeof(float), cudaMemcpyHostToDevice));
+    strata::ds4::AttnRows ar{};
+    ar.gen = 1;
+    ar.p0 = 8192;
+    ar.t0 = 0;
+    ar.win = WIN;
+    ar.R = 4;
+    ar.kcap = KCAP;
+    const float scale = 1.0f / std::sqrt((float) D);
+    const double keys = WIN + KCAP;
+    std::printf("\n=== sparse_attn (step 4.1): %d queries, %d heads, %.0f keys a query, on device %d ===\n", T, H, keys, dev);
+    cudaEvent_t ev0, ev1;
+    CK(cudaEventCreate(&ev0));
+    CK(cudaEventCreate(&ev1));
+    const struct { int mode; const char* name; int iters; } runs[] = {
+        {-1, "default (env / device)", 20}, {0, "scalar F32 (the old path)", 3}, {2, "mma.m8n8k4 single", 20}, {3, "mma.m8n8k4 hi+lo", 20}};
+    for (const auto& r : runs) {
+        attnv70::mode_override() = r.mode;
+        strata::ds4::sparse_attn(d_q, d_win, d_ckv, d_sel, KCAP, ar, d_sink, H, D, T, scale, d_out, 0, strata::ds4::kKvFp4, 0, nullptr);
+        CK(cudaDeviceSynchronize());
+        CK(cudaEventRecord(ev0));
+        for (int i = 0; i < r.iters; ++i)
+            strata::ds4::sparse_attn(d_q, d_win, d_ckv, d_sel, KCAP, ar, d_sink, H, D, T, scale, d_out, 0, strata::ds4::kKvFp4, 0, nullptr);
+        CK(cudaEventRecord(ev1));
+        CK(cudaEventSynchronize(ev1));
+        float ms = 0.0f;
+        CK(cudaEventElapsedTime(&ms, ev0, ev1));
+        ms /= r.iters;
+        const double tflops = (double) T * H * keys * D * 4.0 / (ms * 1e-3) / 1e12;
+        std::printf("  %-28s %9.3f ms/call  %7.2f TFLOPS (the 2 x 2 x keys x 512 x T x heads count)\n", r.name, ms, tflops);
+    }
+    attnv70::mode_override() = -1;
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    cudaFree(d_q);
+    cudaFree(d_out);
+    cudaFree(d_ckv);
+    cudaFree(d_win);
+    cudaFree(d_sel);
+    cudaFree(d_sink);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool do_bench = false;
-    for (int i = 1; i < argc; ++i)
+    bool do_bench = false, only_attn = false, quick = false, rc = false;
+    for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+        else if (std::strcmp(argv[i], "--only") == 0 && i + 1 < argc && std::strcmp(argv[i + 1], "attn") == 0) only_attn = true;   // (the sanitizer runs)
+        else if (std::strcmp(argv[i], "--quick") == 0) quick = true;
+        else if (std::strcmp(argv[i], "--rc") == 0) rc = true;
+    }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) {
         std::printf("SKIPPED: no CUDA device found\n");
         return 77;
     }
     std::printf("Running strata-dsv41 GPU Q1_0 + Q5_K + WMMA + 3-format Engram tests...\n");
-    test_cuda_q10();
-    test_cuda_engram_3formats();
-    test_cuda_q5k_and_wmma();
-    test_cuda_iq1s_iq1m_q6k();
-    test_router_bf16();
+    if (!only_attn) {
+        test_cuda_q10();
+        test_cuda_engram_3formats();
+        test_cuda_q5k_and_wmma();
+        test_cuda_iq1s_iq1m_q6k();
+        test_router_bf16();
+    }
     test_sparse_attn_partial_tile_finite();
+    test_sparse_attn_v70_parity(quick, rc);
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);
         return 1;
     }
     std::printf("ALL ds4_q10_cuda_test CHECKS PASSED!\n");
-    if (do_bench) bench_q10_1214();
+    if (do_bench) {
+        if (!only_attn) bench_q10_1214();
+        bench_sparse_attn_v70();
+    }
     return 0;
 }

@@ -10,6 +10,7 @@
 #include "ds4_numerics.cuh"
 #include "ds4_q6k.cuh"
 #include "ds4_attn_split.cuh"
+#include "ds4_attn_v70.cuh"
 #include "ds4_wmma.cuh"
 #include "ds4_experts_rule.hpp"
 
@@ -3104,6 +3105,8 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
                                                                                    a, sink, heads, scale, out);
         return;
     }
+    // Volta (sm_70): the same matrix on mma.m8n8k4 (ds4_attn_v70.cuh).  STRATA_DS4_FA_V70=0 keeps the scalar kernel.
+    if (attnv70::dispatch(q, win, (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, T, scale, out, s)) return;
 #endif
     // packed rows: as many heads a block as still leaves two blocks a multiprocessor (a decoded row serves them all)
     int G = heads_per_block;    if (G != 1 && G != 2 && G != 4 && G != 8) {
