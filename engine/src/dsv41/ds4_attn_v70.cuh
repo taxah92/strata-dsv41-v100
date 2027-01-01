@@ -104,7 +104,7 @@ __global__ void __launch_bounds__(kV70Threads, 2) sparse_attn_v70_mma_kernel(
     __shared__ float m_run[kV70Heads], den[kV70Heads], ts[kV70Heads], qdown[kV70Heads], qup[kV70Heads];
 
     const int tid = (int) threadIdx.x, wp = tid >> 5, lane = tid & 31;
-    const int qp = lane >> 2;                       // quad-pair
+    const int qp = (lane >> 2) & 3;                 // quad-pair (lanes 4q..4q+3 and 4q+16..4q+19)
     const int jj = (lane & 3) + 4 * (lane >> 4);    // thread within it
     const int crow = (lane & 1) + 4 * (lane >> 4);  // C row of register 0
     const int ccol = lane & 2;                      // C column of register 0
@@ -165,7 +165,7 @@ __global__ void __launch_bounds__(kV70Threads, 2) sparse_attn_v70_mma_kernel(
             if constexpr (SPLIT_HL) {
                 const float2 f01 = __half22float2(h01), f23 = __half22float2(h23);
                 const __half2 l01 = __floats2half2_rn(x0 - f01.x, x1 - f01.y), l23 = __floats2half2_rn(x2 - f23.x, x3 - f23.y);
-                *(uint2*) &ql[qk_head * kV70QLd + qk_dh * 32 + 4 * s] = make_uint2(h2bits(l01), h2bits(l23));
+                *(uint2*) &ql[qk_head * kV70QLd + k0 + qk_dh * 32 + 4 * s] = make_uint2(h2bits(l01), h2bits(l23));
             }
         }
     }
@@ -173,7 +173,8 @@ __global__ void __launch_bounds__(kV70Threads, 2) sparse_attn_v70_mma_kernel(
     // P.V: the quad-pair's tiles are (row block q&1, dims 2j + (q>>1) of the warp's 64) for j = 0..3: 8 heads x 8 dims each,
     // k = the 16 keys.  o is the running sum (FP32): the hi and the lo halves of P go into the same mma chain - the lo
     // products are 2^-11 of the hi ones and the accumulator is FP32, so nothing is lost but FP32's own rounding.
-    const int pv_head = (qp & 1) * 8 + jj;
+    const int pv_head = (qp & 1) * 8 + jj;     // this thread's row of A (its head's P)
+    const int pv_row = (qp & 1) * 8 + crow;    // its first row of C (the tile's rows are the block's 8 heads)
     float o[4][8];
 #pragma unroll
     for (int j = 0; j < 4; ++j)
@@ -242,7 +243,7 @@ __global__ void __launch_bounds__(kV70Threads, 2) sparse_attn_v70_mma_kernel(
                 const uint2 b = *(const uint2*) &ks[koff(key, col)];
                 mma884(acc, qh[s][0], qh[s][1], b.x, b.y);
                 if constexpr (SPLIT_HL) {
-                    const uint2 al = *(const uint2*) &ql[qk_head * kV70QLd + qk_dh * 32 + 4 * s];
+                    const uint2 al = *(const uint2*) &ql[qk_head * kV70QLd + k0 + qk_dh * 32 + 4 * s];
                     mma884(accl, al.x, al.y, b.x, b.y);
                 }
             }
@@ -281,39 +282,50 @@ __global__ void __launch_bounds__(kV70Threads, 2) sparse_attn_v70_mma_kernel(
         }
         __syncthreads();
 
-        {   // P.V: rescale the running sums, then the tile (A = this thread's head's 4 keys, B = 4 keys x its dim)
-            const float ts0 = ts[pv_head + crow], ts1 = ts[pv_head + crow + 2];
+        {   // P.V: A = this thread's head's P (4 keys a step, hi and lo in registers), B = 4 keys x its dim; the tile's
+            // hi and lo products run in separate mma chains (th, tl) and are added to the rescaled running sum in FP32
+            // (Volta's tensor cores truncate as they accumulate: in one chain behind the hi products the lo ones are lost)
+            uint2 pa[4], pal[SPLIT_HL ? 4 : 1];
 #pragma unroll
-            for (int j = 0; j < 4; ++j)
+            for (int u = 0; u < 4; ++u) {
+                pa[u] = *(const uint2*) &ps[0][pv_head][4 * u];
+                if constexpr (SPLIT_HL) pal[u] = *(const uint2*) &ps[1][pv_head][4 * u];
+            }
+            const float ts0 = ts[pv_row], ts1 = ts[pv_row + 2];
 #pragma unroll
-                for (int i = 0; i < 8; ++i) o[j][i] *= ((i >> 1) & 1) ? ts1 : ts0;
+            for (int j = 0; j < 4; ++j) {
+                float th[8], tl[SPLIT_HL ? 8 : 1];
 #pragma unroll
-            for (int kc = 0; kc < kV70Keys; kc += 4) {
-                const uint2 a = *(const uint2*) &ps[0][pv_head][kc];
-                uint2 al = make_uint2(0u, 0u);
-                if constexpr (SPLIT_HL) al = *(const uint2*) &ps[1][pv_head][kc];
+                for (int i = 0; i < 8; ++i) {
+                    th[i] = 0.0f;
+                    if constexpr (SPLIT_HL) tl[i] = 0.0f;
+                }
+                const int dim = k0 + (2 * j + (qp >> 1)) * 8 + jj;
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int dim = k0 + (2 * j + (qp >> 1)) * 8 + jj;
+                for (int u = 0; u < 4; ++u) {
+                    const int kc = 4 * u;
                     const uint32_t b0 = h2bits(__halves2half2(__ushort_as_half(ks[koff(kc, dim)]), __ushort_as_half(ks[koff(kc + 1, dim)])));
                     const uint32_t b1 = h2bits(__halves2half2(__ushort_as_half(ks[koff(kc + 2, dim)]), __ushort_as_half(ks[koff(kc + 3, dim)])));
-                    mma884(o[j], a.x, a.y, b0, b1);
-                    if constexpr (SPLIT_HL) mma884(o[j], al.x, al.y, b0, b1);
+                    mma884(th, pa[u].x, pa[u].y, b0, b1);
+                    if constexpr (SPLIT_HL) mma884(tl, pal[u].x, pal[u].y, b0, b1);
                 }
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    o[j][i] = o[j][i] * (((i >> 1) & 1) ? ts1 : ts0) + (SPLIT_HL ? th[i] + tl[i] : th[i]);
             }
         }
         if (t0 + kV70Keys < total) __syncthreads();
     }
 
     // out = o / (den + the sink)
-    const float inv0 = 1.0f / (den[pv_head + crow] + expf(sink[hb + pv_head + crow] - m_run[pv_head + crow]));
-    const float inv1 = 1.0f / (den[pv_head + crow + 2] + expf(sink[hb + pv_head + crow + 2] - m_run[pv_head + crow + 2]));
+    const float inv0 = 1.0f / (den[pv_row] + expf(sink[hb + pv_row] - m_run[pv_row]));
+    const float inv1 = 1.0f / (den[pv_row + 2] + expf(sink[hb + pv_row + 2] - m_run[pv_row + 2]));
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int db = 2 * j + (qp >> 1);
 #pragma unroll
         for (int i = 0; i < 8; i += 2) {
-            const int head = pv_head + crow + ((i >> 1) & 1) * 2;
+            const int head = pv_row + ((i >> 1) & 1) * 2;
             const int dim = k0 + db * 8 + ccol + 4 * (i >> 2);
             const float inv = ((i >> 1) & 1) ? inv1 : inv0;
             *(float2*) (out + ((size_t) t * heads + hb + head) * kV70D + dim) = make_float2(o[j][i] * inv, o[j][i + 1] * inv);
