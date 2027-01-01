@@ -26,7 +26,8 @@
 // Rows of an expert (pf70_partition): 97 rows or more in BMT=128 tiles (a whole number of 128s, the last one with
 // 97..127 rows), then whole 64s in BMT=64 tiles (a last one with 33..63 rows), then 1..32 rows in one BMT=32 tile
 // (the light kernels keep the experts of 16 rows or fewer unless they are switched off).  The wider the tile, the
-// more entries share one decode of the weights - the tiles are bound by the decode's instruction count.
+// more entries share one decode of the weights; what bound the narrow tiles was the number of independent
+// accumulator chains (STRATA_DS4_PF_V70_TILE below).
 //
 // Arithmetic.  FP16 weights (Q1_0: +-d; IQ1_S: dl * code) times FP16 activations, FP32 accumulation: the operands are
 // the ones set_tc_kernel multiplies, so the results agree with it bit for bit.  The epilogue does what the other tiles
@@ -36,11 +37,12 @@
 // XORs a byte of signs) instead of the mask arithmetic (21 operations a byte; a global copy of the table measured
 // slower, its 1024 random LDG.128 a CTA a stage thrash the L1).  STRATA_DS4_PF_V70_IQ_SMEM=1: IQ1_S's selectors from a
 // 16 KB shared-memory copy of g_mma_iq1_sel (the BMT=128 tile only: the narrower tiles would lose their second CTA).
-// STRATA_DS4_PF_V70_TILE=1: the wide tiles (set_v70_wide_kernel) instead of the ones above (the default until they are
-// measured): a warp's tile grows from 32x32 to 64 rows x 32 or 64 entries, so a thread keeps 8 or 16 independent
-// accumulators instead of 4.  The m8n8k4 accumulators of one thread form chains (one update a k step each), and a
-// scheduler can only fill its tensor pipe with enough chains in flight: the narrow tiles measure 27 % (BMT=32) and
-// 36 % (BMT=64) of the FP16 peak - the two numbers fit one latency (~180 cycles an mma) at 6 and 8 chains a scheduler.
+// STRATA_DS4_PF_V70_TILE=0: the narrow tiles (set_v70_kernel) instead of the wide ones (set_v70_wide_kernel, the default).
+// A wide warp's tile is 64 rows x 64 entries (16 independent accumulators a thread) instead of 32x32 (4): the m8n8k4
+// accumulators of a thread form chains (one update a k step each) and a scheduler only fills its tensor pipe with
+// enough chains in flight - the narrow tiles measure 27 % (BMT=32) and 36 % (BMT=64) of the FP16 peak, the two numbers
+// fitting one latency (~180 cycles an mma) at 6 and 8 chains a scheduler.  The 1..32-row tail stays on the narrow
+// BMT=32 tile (faster there).  Streaming loads (__ldcs) of the activations and the weights' raw bytes measured slower.
 #pragma once
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
@@ -386,7 +388,8 @@ __global__ void __launch_bounds__(BMT == 128 ? 256 : 128, BMT == 128 ? 1 : (BMT 
 
 // -------------------------------------------------------------------------------------------------------------------
 // The wide tiles.  128 threads a CTA, RW weight rows x BMT entries, K in stages of 64 values:
-//   - 256 rows x 32 entries  (4 warps 4x1 of 64 rows x 32 entries, 4x2 fragments): the 1..32-row tail;
+//   - 256 rows x 32 entries  (4 warps 4x1 of 64 rows x 32 entries, 4x2 fragments): the 1..32-row tail (not launched:
+//     the narrow BMT=32 tile measures faster there);
 //   - 256 rows x 64 entries  (4 warps 4x1 of 64 rows x 64 entries, 4x4 fragments): the whole 64s;
 //   - 128 rows x 128 entries (4 warps 2x2 of 64 rows x 64 entries, 4x4 fragments): the experts of 97 rows or more.
 // gate / up: the rows are RW/2 gate features and the same RW/2 up features; down: RW features.  Shared memory: the
@@ -408,7 +411,7 @@ constexpr size_t pf70_smem2() {
 bool pf70_wide_mode() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_DS4_PF_V70_TILE");
-        return e != nullptr && std::atoi(e) != 0;
+        return e == nullptr || std::atoi(e) != 0;   // (the wide tiles are the default: TILE=0 takes the narrow ones)
     }();
     return on;
 }
@@ -698,8 +701,9 @@ void pf70_launch_tiles(const SetArgs& a, cudaStream_t s) {
     }
 }
 
-// The set's wide tiles: 128 rows x 128 entries (4x4 fragments, 2 CTAs an SM) for the experts of 97 rows or more,
-// 128 rows x 64 entries (2x4, 3 CTAs) for the whole 64s, 256 rows x 32 entries (4x2, 2 CTAs) for the 1..32-row tail.
+// The set's tiles: 128 rows x 128 entries (4x4 fragments, 2 CTAs an SM) for the experts of 97 rows or more, 128 rows x
+// 64 entries (2x4, 3 CTAs) for the whole 64s, and the narrow BMT=32 tile for the 1..32-row tail (the wide 4x2 one
+// measured slower there: 26.0 / 15.8 TFLOPS against 27.7 / 20.3 on 17..32 rows).
 template <int T, bool GU, bool Q10S, bool IQS>
 void pf70_launch_wide(const SetArgs& a, cudaStream_t s) {
     const unsigned nz = (unsigned) a.n_exp;
@@ -717,11 +721,11 @@ void pf70_launch_wide(const SetArgs& a, cudaStream_t s) {
                           dim3((unsigned) ((a.max_rows + 63) / 64), (unsigned) ((GU ? a.n_ff : a.n_embd) / (GU ? 64 : 128)), nz), 128, sm,
                           s, a);
     }
-    if (a.max_rows > a.skip_le) {   // 41.5 KB (+4 KB)
-        constexpr size_t sm = pf70_smem2<256, 32, Q10S, false>();
-        configure_mma_smem<set_v70_wide_kernel<T, GU, 128, 256, 32, 4, 2, 2, Q10S, false>, true>(sm);
-        strata_ds4_launch(set_v70_wide_kernel<T, GU, 128, 256, 32, 4, 2, 2, Q10S, false>,
-                          dim3(1u, (unsigned) ((GU ? a.n_ff : a.n_embd) / (GU ? 128 : 256)), nz), 128, sm, s, a);
+    if (a.max_rows > a.skip_le) {   // the narrow 64 rows x 32 entries tile: 24.8 KB (+4 KB): 3 CTAs
+        constexpr size_t sm = pf70_smem<T, GU, 32, Q10S, false>();
+        configure_mma_smem<set_v70_kernel<T, GU, 32, Q10S, false>, true>(sm);
+        strata_ds4_launch(set_v70_kernel<T, GU, 32, Q10S, false>, dim3(1u, (unsigned) ((GU ? a.n_ff : a.n_embd) / (GU ? 32 : 64)), nz),
+                          128, sm, s, a);
     }
 }
 
