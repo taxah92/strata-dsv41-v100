@@ -4674,15 +4674,17 @@ int default_fat_rows() {
 }
 
 // The Volta (sm_70) mma.m8n8k4 expert prefill tiles (ds4_pf_v70.cuh).
-// STRATA_DS4_PF_EXP_V70: 0 off, 1 on; default: on sm_70.  STRATA_DS4_PF_EXP_V70_FAT=1: they take the busy experts too
-// (DS4_FAT_ROWS rows or more) and the caller's FP16 GEMMs leave them alone (default 0: the GEMMs keep them).
+// STRATA_DS4_PF_EXP_V70: 0 off, 1 on; default: off (measured on the engine: +1 % prefill with the busy experts left to the
+// FP16 GEMMs, +2.3 % with STRATA_DS4_PF_EXP_V70_FAT=1 - inside the run-to-run spread, so the kernels are opt-in).
+// STRATA_DS4_PF_EXP_V70_FAT=1: they take the busy experts too (DS4_FAT_ROWS rows or more) and the caller's FP16 GEMMs
+// leave them alone (default 0: the GEMMs keep them).
 static std::atomic<int> g_pf_v70_forced{-1};
 int pf_exp_v70_mode() {
     const int f = g_pf_v70_forced.load(std::memory_order_relaxed);
     if (f >= 0) return f;
     static const int mode = [] {
         if (const char* e = std::getenv("STRATA_DS4_PF_EXP_V70")) return std::atoi(e) != 0 ? 1 : 0;
-        return iq_arch_tune().sm == 70 ? 1 : 0;
+        return 0;
     }();
     return mode;
 }
