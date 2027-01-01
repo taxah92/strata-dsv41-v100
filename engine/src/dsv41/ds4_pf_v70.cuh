@@ -69,6 +69,34 @@ __device__ __forceinline__ uint4 pf70_apply_sel2(uint32_t h01, uint32_t h22, uin
     return v;
 }
 
+// Q1_0's 8 sign bits -> the sign bits of 8 halves (16 bytes an entry): the decode is a load and 4 XORs a byte of signs
+// instead of the mask arithmetic (21 operations a byte).
+__device__ uint4 g_pf70_q10_sel[256];
+__global__ void init_pf70_q10_sel_kernel() {
+    for (int i = (int) threadIdx.x; i < 256; i += (int) blockDim.x) {
+        const uint32_t s = ~(uint32_t) i;
+        uint4 v;
+        v.x = ((s & 3u) * 0x40008000u) & 0x80008000u;
+        v.y = (((s >> 2) & 3u) * 0x40008000u) & 0x80008000u;
+        v.z = (((s >> 4) & 3u) * 0x40008000u) & 0x80008000u;
+        v.w = (((s >> 6) & 3u) * 0x40008000u) & 0x80008000u;
+        g_pf70_q10_sel[i] = v;
+    }
+}
+void ensure_pf70_q10_sel(cudaStream_t s) {
+    static std::atomic<int> ready[16];
+    static std::mutex mu;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16) dev = 0;
+    if (ready[dev].load(std::memory_order_acquire) != 0) return;
+    std::lock_guard<std::mutex> lk(mu);
+    if (ready[dev].load(std::memory_order_relaxed) != 0) return;
+    strata_ds4_launch(init_pf70_q10_sel_kernel, 1, 256, 0, s);
+    cudaStreamSynchronize(s);
+    ready[dev].store(1, std::memory_order_release);
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
 // four 8x8x4 products a warp (a 16x16x4 tile): A 2 registers, B 2 registers, D 8 registers a thread
 __device__ __forceinline__ void pf70_mma(float (&d)[8], uint2 a, uint2 b) {
@@ -165,7 +193,12 @@ __global__ void __launch_bounds__(kPfThreads, BMT == 64 ? 2 : 3) set_v70_kernel(
                 uint2* dst = reinterpret_cast<uint2*>(s_w + tr * LDH + 32 * (th + 2 * s));
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const uint4 v = pf70_deq8_q10_h2(d2, (bits >> (8 * j)) & 0xffu);
+                    const uint4 m = __ldg(&g_pf70_q10_sel[(bits >> (8 * j)) & 0xffu]);
+                    uint4 v;
+                    v.x = d2 ^ m.x;
+                    v.y = d2 ^ m.y;
+                    v.z = d2 ^ m.z;
+                    v.w = d2 ^ m.w;
                     dst[2 * j] = make_uint2(v.x, v.y);
                     dst[2 * j + 1] = make_uint2(v.z, v.w);
                 }
@@ -289,6 +322,7 @@ template <int T, bool GU>
 void pf70_launch(const SetArgs& a, cudaStream_t s) {
     if constexpr (pf70_type<T>()) {   // (launch_set is instantiated for every type)
     if constexpr (T == kIQ1_S) ensure_mma_iq1_sel(s);
+    if constexpr (T == kQ1_0) ensure_pf70_q10_sel(s);
     const unsigned ny = (unsigned) ((GU ? a.n_ff : a.n_embd) / (GU ? 32 : 64));
     const unsigned nz = (unsigned) a.n_exp;
     constexpr size_t sm64 = (size_t) (64 + 64) * kPfLdH * sizeof(__half);   // 33.0 KB: 2 blocks a 96 KB SM
