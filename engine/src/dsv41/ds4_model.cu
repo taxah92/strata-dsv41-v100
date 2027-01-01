@@ -15736,7 +15736,7 @@ struct Model::Impl {
         if (T == 1 && !devs.empty()) sync_overlap_tables(devs[0].st);
 #endif
         plan_window(p0, T, wplan);
-        prof_window = prof_on && T == 1;
+        prof_window = prof_on;   // DEV-PROF: every decode window (the verify windows too), not only T == 1
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
         if (par) {
@@ -15754,6 +15754,25 @@ struct Model::Impl {
         if (!check_tp_ar_health(err)) return false;
         st.head_ms += now_ms() - th;
         prof_collect();
+        if (prof_on) {   // DEV-PROF (serve mode): the decode windows' GPU time by stage, a mean over 32 windows (st.prof_ms is cumulative)
+            static double acc[6] = {};
+            static double accT = 0;
+            static int cnt = 0;
+            for (int i = 0; i < 6; ++i) acc[i] += st.prof_ms[i];
+            accT += T;
+            if (++cnt == 32) {
+                double sum = 0;
+                for (int i = 0; i < 6; ++i) sum += acc[i];
+                std::fprintf(stderr,
+                             "ds4 window GPU time (DS4_PROF), 32 windows, mean T %.2f: total %.2f ms - between layers %.2f, "
+                             "attention %.2f, routing + shared expert %.2f, experts gate/up %.2f, waiting for the CPU lane %.2f, "
+                             "down + post %.2f\n",
+                             accT / cnt, sum / cnt, acc[0] / cnt, acc[1] / cnt, acc[2] / cnt, acc[3] / cnt, acc[4] / cnt, acc[5] / cnt);
+                for (double& v : acc) v = 0;
+                accT = 0;
+                cnt = 0;
+            }
+        }
         pos += T;
         st.tokens += T;
         cache_tick(T);
