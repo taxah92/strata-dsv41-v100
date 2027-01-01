@@ -139,3 +139,76 @@ After **Wave 0** (config-only tuning, deployed to prod 2026-12-31):
 | After **Phase 2** (`Q8_0`/`BF16` router + `Q5_K` Volta TC + grouped `wo_a`) | **~68–76 tok/s** | ~700–750 tok/s |
 | After **Phase 3** (`Q1_0`/`IQ1_S` Volta TC decode + prefill) | **~75–85 tok/s** | ~850–950 tok/s |
 | After **Phase 4** (Volta TC `sparse_attn`) | **~75–85 tok/s** | **~1,000–1,300+ tok/s** |
+
+> The Phase 2 / 3 decode targets are being revised: the measurements in §5 show that dense Q5_K matvecs are only ~9–25 % of a DSpark verify window. Prefill targets stand.
+
+---
+
+## 5. Measurements After Phase 1 (2027-01-01, 2×V100, HBM2 999 MHz, ECC `0/0`)
+
+A 20-minute window on `llm` with prod stopped (14:00–14:20 +05). Prod was returned unchanged: `strata-dsv41` + `strata-preempt` active, `/health` 200, `NRestarts=0`, 2787/1245 hot experts, 664/670 MiB free. Everything below was measured on the Phase 1 binary (`b11c957`) unless noted.
+
+### 5.1 Dense-kernel microbenchmark (branch `feat/dense-bench`, `90ac9f4`, target `ds4_dense_bench`)
+
+Device: GPU 1 (V100-SXM2-16GB). Measured HBM2 read roofline **1000.5 GB/s** (256 MB read kernel, before and after the shapes; cross-checked with a float4 read 982–1016 GB/s, D2D copy 937 GB/s, wall-clock 1001–1020 GB/s). The card runs at 999 MHz = 1023 GB/s peak; `cudaDeviceProp` reports the nominal 877 MHz (898 GB/s), which is why the measured value is higher.
+
+`gg::mv` ("full": dispatch + activation quantization), ms per call / % of roofline:
+
+| shape | type | T=1 | T=4 | T=8 | T=16 |
+|---|---|---|---|---|---|
+| `attn_q_b` k=1280 n=32768 | Q5_K | 0.0410 / 70 % | 0.0532 / 54 % | 0.0758 / 38 % | 0.1229 / 23 % |
+| `wo_a` 8× k=4096 n=1024 | Q5_K | 0.0369 / 63 % | 0.0481 / 48 % | 0.0635 / 36 % | 0.1321 / 17 % |
+| `attn_output_b` k=8192 n=5120 | Q5_K | 0.0420 / 69 % | 0.0492 / 59 % | 0.0625 / 46 % | 0.1413 / 20 % |
+| `shexp` gate+up k=5120 n=2304 ×2 | Q5_K | 0.0276 / 59 % | 0.0328 / 50 % | 0.0420 / 39 % | 0.0932 / 17 % |
+| `shexp` down k=2304 n=5120 | Q5_K | 0.0184 / 44 % | 0.0225 / 36 % | 0.0292 / 28 % | 0.0399 / 20 % |
+| `lm_head` k=5120 n=129280 | Q5_K | 0.4669 / 97 % | 0.5960 / 76 % | 0.8376 / 54 % | 2.2569 / 20 % |
+| `engram_kv` k=6144 n=25600 | Q5_K | 0.1239 / 87 % | 0.1505 / 72 % | 0.2007 / 54 % | 0.5233 / 21 % |
+| `attn_q_a`+`attn_kv` k=5120 | Q8_0 | 0.0189 / 51 % | 0.0225 / 43 % | 0.0276 / 35 % | 0.0369 / 26 % |
+
+At T=1 the large matrices already sit at the roofline (`lm_head` 97 %, `engram_kv` 87 %). From T≥4 the time grows 2.2–4.8× by T=16, i.e. the kernels turn compute-bound on the dp4a path — that is the window a Tensor Core kernel can win. Q5_K average at T≥4: 39.5 % of roofline (36.0 % weighted by bytes). The `kernel`-only mode is 2–3 µs faster per call (activation quantization is a separate ~5 µs launch).
+
+### 5.2 Prefill profile (`DS4_PROF=1`, 14,727 tokens, 708–720 tok/s, wall 20.5 s)
+
+GPU time summed over both devices, 33.0 s in total:
+
+| stage | ms | share |
+|---|---:|---:|
+| between layers (2-GPU pipeline fill/drain) | 13 776 | 41.7 % |
+| experts incl. waits | 10 577 | 32.0 % |
+| sparse attention | 5 737 | 17.4 % |
+| `q_b` + rope | 896 | 2.7 % |
+| attn rest (`wo_a`/`wo_b`, hc_post) | 521 | 1.6 % |
+| compressor + indexer | 506 | 1.5 % |
+| shared expert | 332 | 1.0 % |
+| ffn mHC + router + sort | 266 | 0.8 % |
+| engram / attn mHC / attn projections | 162 / 153 / 95 | 1.3 % |
+
+- The expert kernels alone take **4.52 s at 26–34 TFLOPS** (Wave 0: 20–23 TFLOPS — Phase 1.1 lifted them), of 125 TFLOPS peak.
+- "Between layers" is almost entirely pipeline idle: GPU1 waits for GPU0's first 8192-token chunk, GPU0 idles while GPU1 finishes the last one. A 2-stage layer split costs (N+1)/N; 4096 vs 8192 is within ~5 % because per-chunk kernel efficiency drops for small chunks.
+
+### 5.3 Verify-window profile (DSpark on)
+
+`DS4_PROF` disables CUDA Graphs and the stock decode profile only covers T=1 windows (none exist with DSpark), so the window profile was taken with a dev build (branch `dev/serve-window-prof`, `b2994ad`) that marks every decode window.
+
+Per window, summed over both devices, mean T = 5.0: **total 110.8 ms** — MoE (gate/up + down + CPU lane + combine) 52.5 ms (47 %), attention 34.8 ms (31 %), routing + shared expert 12.5 ms (11 %), between layers 9.8 ms (9 %). With T>1 the gate/up and CPU-wait marks are not recorded, so the whole MoE lands in "down + post".
+
+Q5_K matvecs inside the window (from §5.1 at T≈5): attention projections 6.5 ms + shared expert 2.4 ms + `lm_head` 0.65 ms ≈ **9.6 ms**, ~9 % of the profiled window; once CUDA Graphs remove the launch overhead the share is higher (estimated 15–25 %, to be measured with `nsys`, §5.6).
+
+Drafts: 170 of 308 kept over 76 rounds (2.2 per round, 3.3 tokens per round); decode 44–47 tok/s in the profile runs (graphs off), 23.8 tok/s with `--dspark off`.
+
+### 5.4 What this changes in the roadmap
+
+- **Step 2.1 (Q8_0 TC + BF16 router).** The Q8_0 matrices are small and HBM/latency-bound, and the DSpark markov head cannot be batched (its steps are sequential), so the promised +3–5 % decode is not realistic. Only the BF16 router storage pays off:
+  - **BF16 router — implemented** on `feat/router-bf16` (`c8120a1`), not deployed. The pack's `ffn.gate_inp` is BF16 (GGUF type 30) in all 40 layers, so the device copy is stored as BF16: 314.6 → 157.3 MB, plus a 7.9 MB scratch per GPU for the T≥32 cuBLAS path (net −141.6 MB). `gemv_bf16_kernel` is bit-identical to `gemv_f32_kernel` for BF16-sourced weights — unit test `bit_diffs=0` at T=1/2/8/16 and on the cuBLAS path at T=32/64, `REG:32 STACK:0 LOCAL:0`, CPU `ctest` 4/4. Live run: 2790/1251 hot experts (was 2787/1245), 670/672 MiB free (was 664/670). Kill-switch `STRATA_DS4_ROUTER_BF16=0`.
+  - An end-to-end text comparison is **not** a valid gate here: with DSpark on, generation is not reproducible from run to run (different draft patterns every time, even with the kill-switch off and the same cache composition).
+- **Step 2.2 (Q5_K TC).** The kernel-level headroom is real (39.5 % of roofline at T≥4), but Q5_K is only ~9–25 % of a verify window: expected decode gain **+4–8 %**, not +12–20 %. Deprioritized behind prefill.
+- **Prefill (Steps 3.2 + 4.1) is the better next target.** Expert kernels run at ~30 of 125 TFLOPS and sparse attention is scalar FP32; together 10.3 s of the 33.0 s summed GPU time. At 60–80 TFLOPS and 3–5× respectively the wall goes from 20.5 s to ≈17 s (the pipeline floor for two 8192-token chunks).
+
+### 5.5 Artifacts on `llm`
+
+`~/dsv41-router` (BF16 router build; GPU test log `/tmp/router-bf16-gpu-test.log`), `~/dsv41-bench` (`dense_bench.txt`, `dense_bench.json`), `~/dsv41-winprof` (dev build with the window profiler), `~/dsv41-prof` (profile runs: `engine.log`, `prompt.txt`, responses), `~/dsv41-nsys` (unfinished `prof.qdstrm` — the session was killed before the report was written).
+
+### 5.6 Next window (≈5 min, prod stopped)
+
+1. `nsys profile --trace=cuda --duration=120` on the prod path with CUDA Graphs on, one 250-token request: per-kernel share of a verify window and the cost of the DSpark draft phase. `--duration` makes the session finalize the report on its own (a signal to `nsys` left only a `.qdstrm`).
+2. A/B `--prefill-chunk 4096` vs `8192` on the same 14.7K prompt.
