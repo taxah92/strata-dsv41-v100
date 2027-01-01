@@ -960,7 +960,9 @@ double ref_iq1s_elem(const uint8_t* blk, int j) {
 
 // Step 3.2 of docs/PLAN-VOLTA.md: the Volta mma.m8n8k4 expert prefill tiles (ds4_pf_v70.cuh) against the WMMA tiles
 // (pf_v70_force(0)) and an FP64 reference.  One call of 513 experts (> kLightMaxExp: the light kernels stay out, the
-// tiles take every row count) whose row counts are 1, 7, 17, 32, 33, 63, 64, 65, 97, 128, 129, 200, 512 and then 1.
+// tiles take every row count) whose row counts are 1, 7, 17, 32, 33, 63, 64, 65, 97, 128, 129, 200, 512, then 1, and
+// the last three experts 33, 47 and 63 (a partial 64-tile at the very end of the buffers: a tile that reads or writes
+// past its expert's rows runs off them there - the engine's buffers hold exactly the set's rows).
 void test_pf_v70_set() {
     namespace iq = strata::ds4::gguf::iq;
     std::mt19937 rng(20270101);
@@ -1007,7 +1009,8 @@ void test_pf_v70_set() {
         std::memcpy(h_blob.data() + off_w2, h_w2.data(), h_w2.size());
 
         std::vector<int> h_bounds(NEXP + 1, 0);
-        for (int e = 0; e < NEXP; ++e) h_bounds[e + 1] = h_bounds[e] + (e < 13 ? pattern[e] : 1);
+        for (int e = 0; e < NEXP; ++e)
+            h_bounds[e + 1] = h_bounds[e] + (e < 13 ? pattern[e] : e == NEXP - 3 ? 33 : e == NEXP - 2 ? 47 : e == NEXP - 1 ? 63 : 1);
         const int total = h_bounds[NEXP];
         const int max_rows = 512;
         std::vector<uint16_t> h_xf16((size_t) total * D);

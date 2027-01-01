@@ -192,7 +192,7 @@ __global__ void __launch_bounds__(BMT == 128 ? 256 : 128, BMT == 128 ? 1 : (BMT 
         const int base = lo + n128;
         r0 = base + (int) blockIdx.x * 64;
         if (r0 >= base + n64) return;
-        nr = min(64, base + n64 - r0);
+        nr = min(64, hi - r0);   // (the last tile is partial, 33..63 rows: never past the expert's end - the buffers hold exactly its rows)
     } else {
         if (n32 <= 0) return;
         r0 = lo + n128 + n64;
@@ -465,7 +465,7 @@ __global__ void __launch_bounds__(NT, MINCTA) set_v70_wide_kernel(const SetArgs 
         const int base = lo + n128;
         r0 = base + (int) blockIdx.x * 64;
         if (r0 >= base + n64) return;
-        nr = min(64, base + n64 - r0);
+        nr = min(64, hi - r0);   // (the last tile is partial, 33..63 rows: never past the expert's end - the buffers hold exactly its rows)
     } else {
         if (n32 <= 0) return;
         r0 = lo + n128 + n64;
