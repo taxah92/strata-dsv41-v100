@@ -1357,7 +1357,7 @@ static double rel_l2(const std::vector<float>& a, const std::vector<float>& b) {
 
 // Step 4.1 (docs/PLAN-VOLTA.md): the Volta mma.m8n8k4 sparse attention against the scalar kernel it replaces on sm_70.
 // The scalar kernel is the reference (F32); the same inputs go through sparse_attn with the new kernel forced on.
-void test_sparse_attn_v70_parity(bool quick = false) {
+void test_sparse_attn_v70_parity(bool quick = false, bool rc = false) {   // rc: the new kernel only, no scalar reference (racecheck)
     namespace attnv70 = strata::ds4::attnv70;
     int dev = 0, maj = 0, min = 0;
     CK(cudaGetDevice(&dev));
@@ -1437,6 +1437,17 @@ void test_sparse_attn_v70_parity(bool quick = false) {
                     CK(cudaDeviceSynchronize());
                     CK(cudaMemcpy(got.data(), dst, n * sizeof(float), cudaMemcpyDeviceToHost));
                 };
+                if (rc) {   // (racecheck: exercise both modes of the new kernel, skip the slow scalar reference and the checks)
+                    run(3, d_out);
+                    run(2, d_out);
+                    ++ncase;
+                    cudaFree(d_q);
+                    cudaFree(d_sink);
+                    cudaFree(d_ref);
+                    cudaFree(d_out);
+                    cudaFree(d_sel);
+                    continue;
+                }
                 run(0, d_ref);
                 ref = got;
                 run(3, d_out);
@@ -1498,7 +1509,7 @@ void bench_sparse_attn_v70() {
         for (int i = 0; i < 256; ++i) row[i] = (uint8_t) (rng() & 0xff);
         for (int i = 0; i < 32; ++i) row[256 + i] = (uint8_t) (((rng() & 1) << 7) | ((2 + (int) (rng() % 11)) << 3) | (rng() & 7));
     }
-    std::vector<uint16_t> h_win((size_t) (WIN + 64) * D, 0x3c00u);
+    std::vector<uint16_t> h_win((size_t) (WIN + T) * D, 0x3c00u);   // at p0 >= win query ta reads the rows ta + 1 .. ta + WIN
     std::vector<int> h_sel((size_t) T * KCAP);
     for (auto& x : h_sel) x = (int) (rng() % NROWS);
     std::vector<float> h_sink(H, 0.0f);
@@ -1527,7 +1538,8 @@ void bench_sparse_attn_v70() {
     cudaEvent_t ev0, ev1;
     CK(cudaEventCreate(&ev0));
     CK(cudaEventCreate(&ev1));
-    const struct { int mode; const char* name; int iters; } runs[] = {{0, "scalar F32 (the old path)", 3}, {2, "mma.m8n8k4 single", 20}, {3, "mma.m8n8k4 hi+lo", 20}};
+    const struct { int mode; const char* name; int iters; } runs[] = {
+        {-1, "default (env / device)", 20}, {0, "scalar F32 (the old path)", 3}, {2, "mma.m8n8k4 single", 20}, {3, "mma.m8n8k4 hi+lo", 20}};
     for (const auto& r : runs) {
         attnv70::mode_override() = r.mode;
         strata::ds4::sparse_attn(d_q, d_win, d_ckv, d_sel, KCAP, ar, d_sink, H, D, T, scale, d_out, 0, strata::ds4::kKvFp4, 0, nullptr);
@@ -1557,11 +1569,12 @@ void bench_sparse_attn_v70() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool do_bench = false, only_attn = false, quick = false;
+    bool do_bench = false, only_attn = false, quick = false, rc = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
         else if (std::strcmp(argv[i], "--only") == 0 && i + 1 < argc && std::strcmp(argv[i + 1], "attn") == 0) only_attn = true;   // (the sanitizer runs)
         else if (std::strcmp(argv[i], "--quick") == 0) quick = true;
+        else if (std::strcmp(argv[i], "--rc") == 0) rc = true;
     }
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) {
@@ -1577,7 +1590,7 @@ int main(int argc, char** argv) {
         test_router_bf16();
     }
     test_sparse_attn_partial_tile_finite();
-    test_sparse_attn_v70_parity(quick);
+    test_sparse_attn_v70_parity(quick, rc);
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);
         return 1;
