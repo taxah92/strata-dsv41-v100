@@ -153,7 +153,7 @@ __global__ void __launch_bounds__(kPfThreads, BMT == 64 ? 2 : 3) set_v70_kernel(
         if (sr < 0) return;
         const uint16_t* p = x16 + (size_t) sr * a.ldx + (size_t) st * kPfStage + hf * kAh;
 #pragma unroll
-        for (int j = 0; j < kAh / 8; ++j) ax[j] = *reinterpret_cast<const uint4*>(p + 16 * j);
+        for (int j = 0; j < kAh / 8; ++j) ax[j] = *reinterpret_cast<const uint4*>(p + 8 * j);   // (8 halves a uint4)
     };
     // ... and what they decode to (FP16, 8 bytes a store: the 132-half rows are 8-byte, not 16-byte, aligned)
     auto store_w = [&]() {

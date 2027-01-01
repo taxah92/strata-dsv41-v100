@@ -1126,6 +1126,30 @@ void test_pf_v70_set() {
         }
         const double rl_h[2] = {std::sqrt(num[0][0] / den[0]), std::sqrt(num[1][0] / den[0])};
         const double rl_y[2] = {std::sqrt(num[0][1] / den[1]), std::sqrt(num[1][1] / den[1])};
+        {   // which tile is off: the largest |V70 - FP64| by the expert's row count (h / y)
+            double worst_h[14] = {}, worst_y[14] = {};
+            for (int e = 0; e < NEXP; ++e) {
+                const int key = e < 13 ? e : 13;
+                for (int r = h_bounds[e]; r < h_bounds[e + 1]; ++r) {
+                    for (int o = 0; o < FF; ++o) {
+                        const double g = (double) strata::kernels::f32_from_f16(h_got[1][(size_t) r * FF + o]);
+                        worst_h[key] = std::max(worst_h[key], std::abs(g - ref_h[(size_t) r * FF + o]));
+                        const double y = (double) y_got[1][(size_t) r * D + o];
+                        worst_y[key] = std::max(worst_y[key], std::abs(y - ref_y[(size_t) r * D + o]));
+                    }
+                }
+            }
+            std::printf("    V70 vs FP64 max|d| by rows (h/y):");
+            for (int k = 0; k < 14; ++k) std::printf(" %d:%.1e/%.1e", k < 13 ? pattern[k] : 1, worst_h[k], worst_y[k]);
+            std::printf("\n");
+            const int rs = h_bounds[6];   // (the 64-row expert: its first row, its first outputs)
+            std::printf("    row %d of the 64-row expert, h[0..3]: V70 %.4f %.4f %.4f %.4f | ref %.4f %.4f %.4f %.4f\n", rs,
+                        (double) strata::kernels::f32_from_f16(h_got[1][(size_t) rs * FF + 0]),
+                        (double) strata::kernels::f32_from_f16(h_got[1][(size_t) rs * FF + 1]),
+                        (double) strata::kernels::f32_from_f16(h_got[1][(size_t) rs * FF + 2]),
+                        (double) strata::kernels::f32_from_f16(h_got[1][(size_t) rs * FF + 3]), ref_h[(size_t) rs * FF + 0],
+                        ref_h[(size_t) rs * FF + 1], ref_h[(size_t) rs * FF + 2], ref_h[(size_t) rs * FF + 3]);
+        }
         CHECK(nonfinite[0] == 0 && nonfinite[1] == 0, "set V70 %s: non-finite outputs (WMMA %d, V70 %d)", iq::name(type), nonfinite[0],
               nonfinite[1]);
         CHECK(rl_h[0] < 1e-3 && rl_h[1] < 1e-3, "set V70 %s: h rel_l2 WMMA=%.3e V70=%.3e", iq::name(type), rl_h[0], rl_h[1]);
@@ -1145,9 +1169,12 @@ void bench_pf_v70() {
     std::mt19937 rng(2027);
     std::uniform_int_distribution<int> bdist(0, 255);
     std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+    int rmin = 80, rmax = 120;   // DS4_PF_BENCH_ROWS=min,max: the experts' row counts (the model's sets average ~100)
+    if (const char* e = std::getenv("DS4_PF_BENCH_ROWS")) std::sscanf(e, "%d,%d", &rmin, &rmax);
+    rmax = std::max(rmax, rmin);
     std::vector<int> h_bounds(NEXP + 1, 0);
-    for (int e = 0; e < NEXP; ++e) h_bounds[e + 1] = h_bounds[e] + 80 + (int) (rng() % 41);
-    const int total = h_bounds[NEXP], max_rows = 120;
+    for (int e = 0; e < NEXP; ++e) h_bounds[e + 1] = h_bounds[e] + rmin + (int) (rng() % (uint32_t) (rmax - rmin + 1));
+    const int total = h_bounds[NEXP], max_rows = rmax;
     int* d_b = nullptr;
     int* d_ix = nullptr;
     uint16_t *d_xf16 = nullptr, *d_h16 = nullptr;
@@ -1239,9 +1266,9 @@ void bench_pf_v70() {
             CK(cudaEventElapsedTime(&ms_dn, ev0, ev1));
             const double gu_ms = ms_gu / ITERS, dn_ms = ms_dn / ITERS;
             const double gu_fl = (double) total * 2.0 * FF * D * 2.0, dn_fl = (double) total * D * FF * 2.0;
-            std::printf("  [Prefill %s 27exp x 80..120 rows | PF_EXP_V70=%d] gu=%.3f ms (%.2f TFLOPS)  dn=%.3f ms (%.2f TFLOPS)  "
+            std::printf("  [Prefill %s 27exp x %d..%d rows | PF_EXP_V70=%d] gu=%.3f ms (%.2f TFLOPS)  dn=%.3f ms (%.2f TFLOPS)  "
                         "tot=%.3f ms (%.2f TFLOPS)\n",
-                        iq::name(type), mode, gu_ms, gu_fl / (gu_ms * 1e9), dn_ms, dn_fl / (dn_ms * 1e9), gu_ms + dn_ms,
+                        iq::name(type), rmin, rmax, mode, gu_ms, gu_fl / (gu_ms * 1e9), dn_ms, dn_fl / (dn_ms * 1e9), gu_ms + dn_ms,
                         (gu_fl + dn_fl) / ((gu_ms + dn_ms) * 1e9));
         }
         iq::pf_v70_force(-1);
