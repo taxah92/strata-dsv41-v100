@@ -5926,6 +5926,8 @@ struct Model::Impl {
                 if (sm120_pf.empty() && sa.lay.fmt == gg::kFmtMXFP4 && !gg::mx_experts(sa.lay) && D % 256 == 0 && FF % 256 == 0 &&
                     gg::expert_type(sa.lay, 1) == gg::expert_type(sa.lay, 0) &&
                     gg::iq::f16_rows_ok(gg::expert_type(sa.lay, 0)) && gg::iq::f16_rows_ok(gg::expert_type(sa.lay, 2)) &&
+                    !(gg::iq::pf_exp_v70_fat() && gg::iq::pf_exp_v70_ok(gg::expert_type(sa.lay, 0)) &&
+                      gg::iq::pf_exp_v70_ok(gg::expert_type(sa.lay, 2))) &&   // (the Volta tiles take them: STRATA_DS4_PF_EXP_V70_FAT=1)
                     fat_ready(d, c, D, FF)) {
                     int rest = 0;
                     for (int i = i0; i < j; ++i) {
