@@ -177,6 +177,7 @@ if(STRATA_BUILD_TESTS)
     strata_dsv41_host
     strata_dsv41_kernels
     CUDA::cudart
+    CUDA::cublas
     Threads::Threads
   )
   set_target_properties(ds4_q10_cuda_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")

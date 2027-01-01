@@ -385,6 +385,22 @@ float bf16_to_f32(uint16_t b) {
     std::memcpy(&f, &u, 4);
     return f;
 }
+
+// The router's weights kept as the pack holds them when they are BF16 (STRATA_DS4_ROUTER_BF16=0: widened to F32 as
+// before, at load and at every call).  Read once, at the first load - long before any graph is recorded.  CUDA only:
+// the other backends keep the F32 path (gemv_bf16 has no kernel there).
+#if defined(__CUDACC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+#define DS4_ROUTER_BF16 1
+#else
+#define DS4_ROUTER_BF16 0
+#endif
+static bool router_bf16_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DS4_ROUTER_BF16");
+        return e == nullptr ? true : (std::atoi(e) != 0);
+    }();
+    return on && DS4_ROUTER_BF16;
+}
 float f16_to_f32(uint16_t h) {
     const uint32_t s = (uint32_t) (h >> 15) << 31, e = (h >> 10) & 0x1f, m = h & 0x3ff;
     uint32_t u;
@@ -794,6 +810,9 @@ struct Dev {
     // (--parallel) a multi step's new compressed rows of each row's conversation gathered for the other groups' readers:
     // kWin ckv rows, then kWin index-key rows
     uint8_t* mstage = nullptr;
+    // the chunk path's cuBLAS router GEMM reads F32 weights: a BF16 router's are widened into this scratch before the
+    // GEMM (allocated at load, the largest BF16 router of the device - nothing is allocated under a graph capture)
+    float* gate32 = nullptr;
 };
 
 // the chunked prompt path's buffers on a device: a chunk of C tokens through a layer at once (the attention in slabs of
@@ -997,6 +1016,7 @@ struct Layer {
           *gate_bias_vl = nullptr;   // (the image tokens' routing bias, with the vision tower)
     uint16_t* i_wproj = nullptr;
     float* gate_w = nullptr;   // the router's weights, F32 (DeepSeek's inference computes the gate in F32)
+    uint16_t* gate_wb = nullptr;   // the router's weights as the pack's BF16 bits (gate_w null then; the same logits, see gemv_bf16)
     uint8_t* win = nullptr;                     // [win] rows of kKvFp8 (kv_row_bytes)
     float *c_kv = nullptr, *c_score = nullptr;  // the compressor's partial group (ratio > 1)
     // a run of chunks' states on the way (feed_mark, feed_marks): the ring and the partial group as they were before a
@@ -2752,6 +2772,16 @@ struct Model::Impl {
         cudaSetDevice(d.id);
         CK(cudaMemcpy(p, v.data(), n * 4, cudaMemcpyHostToDevice));
         return true;
+    }
+    // the router's weights [n_exp][dim]: a BF16 tensor of the pack stays BF16 on the device (gate_wb, the raw bits; the
+    // logits come out the same either way - gemv_bf16 is gemv_f32 on the widened values), anything else as F32 (gate_w)
+    bool gate(Dev& d, const std::string& name, Layer& l, std::string& err, size_t* acct) {
+        const Tensor* t = pk.get(name);
+        if (router_bf16_enabled() && t != nullptr && t->dtype == "BF16" && t->bytes == (uint64_t) l.n_exp * g.dim * 2) {
+            if (!dalloc(d, l.gate_wb, t->bytes / 2, err, acct)) return false;
+            return upload(d, *t, l.gate_wb, err);
+        }
+        return f32(d, name, l.gate_w, err, acct, (size_t) l.n_exp * g.dim);
     }
     bool f16raw(Dev& d, const std::string& name, uint16_t*& p, std::string& err, size_t* acct) {
         const Tensor* t = pk.get(name);
@@ -6051,7 +6081,7 @@ struct Model::Impl {
                       f32(d, P + "hc_attn_base", l.hca_base, err, acct) && f32(d, P + "hc_ffn_fn", l.hcf_fn, err, acct) &&
                       f32(d, P + "hc_ffn_scale", l.hcf_scale, err, acct) &&
                       f32(d, P + "hc_ffn_base", l.hcf_base, err, acct) &&
-                      f32(d, P + "ffn.gate.weight", l.gate_w, err, acct, (size_t) l.n_exp * g.dim) &&
+                      gate(d, P + "ffn.gate.weight", l, err, acct) &&
                       f32(d, P + "ffn.gate.bias", l.gate_bias, err, acct, (size_t) l.n_exp) &&
                       (l.mtp || img_tok < 0 || pk.get(P + "ffn.gate.bias_vl") == nullptr ||
                        f32(d, P + "ffn.gate.bias_vl", l.gate_bias_vl, err, acct, (size_t) l.n_exp)) &&
@@ -6159,6 +6189,14 @@ struct Model::Impl {
                 !f32(d, "mtp.0.main_norm.weight", d_main_norm, err, acct, (size_t) g.dim))
                 return false;
         }
+        // the chunk path's cuBLAS router GEMM wants F32 weights: room for this device's largest BF16 router
+        size_t gate32_n = 0;
+        for (const Layer& l0 : L)
+            for (int mi = 0; mi < l0.nm; ++mi) {
+                const Layer& l = member(l0, mi);
+                if (l.dev == di && l.gate_wb != nullptr) gate32_n = std::max(gate32_n, (size_t) l.n_exp * g.dim);
+            }
+        if (gate32_n != 0 && !dalloc(d, d.gate32, gate32_n, err, acct)) return false;
         return true;
     }
 
@@ -11031,14 +11069,26 @@ struct Model::Impl {
     static bool file_read(const Layer& l, int e) {
         return l.slot[(size_t) e] < 0 && (l.ram.empty() || l.ram[(size_t) e] < 0);
     }
+    // the router's logits for T rows of x (D values a row) into y (rows ldy apart): the BF16 weights through gemv_bf16 -
+    // gemv_f32's bits on the values they stand for - or the F32 ones as before.  A launch and nothing else, so it records
+    // into a graph as gemv_f32 did.
+    void router_gemv(const Layer& l, const float* x, int D, int T, float* y, int ldy, cudaStream_t s) {
+#if DS4_ROUTER_BF16
+        if (l.gate_wb != nullptr) {
+            gemv_bf16(l.gate_wb, x, l.n_exp, D, T, y, ldy, s);
+            return;
+        }
+#endif
+        gemv_f32(l.gate_w, x, l.n_exp, D, T, y, ldy, s);
+    }
     // the layer whose picks layer l0 guesses a layers ahead (1, 2): the next ones of its stack on its device, MXFP4
     // experts read in place, some of them from the files now (none: nothing to read early - null)
     const Layer* ahead_layer(const Layer& l0, int a) const {
         const int j = l0.il + a, end = l0.mtp ? g.nl + g.n_mtp : g.nl;
         if (j >= end || j >= (int) L.size()) return nullptr;
         const Layer& n = L[(size_t) j];
-        if (n.dev != l0.dev || n.mtp != l0.mtp || n.lay.fmt != gg::kFmtMXFP4 || n.gate_w == nullptr || n.n_exp > 1024 ||
-            (int) n.slot.size() < n.n_exp)
+        if (n.dev != l0.dev || n.mtp != l0.mtp || n.lay.fmt != gg::kFmtMXFP4 || (n.gate_w == nullptr && n.gate_wb == nullptr) ||
+            n.n_exp > 1024 || (int) n.slot.size() < n.n_exp)
             return nullptr;
         for (int e = 0; e < n.n_exp; ++e)
             if (file_read(n, e)) return &n;
@@ -13533,7 +13583,14 @@ struct Model::Impl {
 #if !defined(STRATA_METAL)
         if (T >= 32 && c.blas != nullptr) {
             const float one = 1.0f, zero = 0.0f;
-            if (cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.n_exp, T, D, &one, l.gate_w, D, c.x, D, &zero, c.glog,
+            const float* gw = l.gate_w;
+#if DS4_ROUTER_BF16
+            if (l.gate_wb != nullptr) {   // (BF16 weights: widened into the device's F32 scratch - the bits the F32 path gave cuBLAS)
+                bf16_widen(l.gate_wb, d.gate32, (size_t) l.n_exp * D, s);
+                gw = d.gate32;
+            }
+#endif
+            if (cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, l.n_exp, T, D, &one, gw, D, c.x, D, &zero, c.glog,
                             1024) != CUBLAS_STATUS_SUCCESS) {
                 err = "cublasSgemm (MoE router gate)";
                 return false;
@@ -13541,7 +13598,7 @@ struct Model::Impl {
         } else
 #endif
         {
-            gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
+            router_gemv(l, c.x, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
         }
         for (int r0 = 0; r0 < T; r0 += kVlRows) {   // (route()'s image bits cover kVlRows rows a call)
             const int nr = std::min(kVlRows, T - r0);
@@ -16568,7 +16625,7 @@ struct Model::Impl {
 #if DS4_HAS_SM120_WAVE2
             // Task 15: Blackwell OverlappedMoe (resident VRAM hits + PCIe-pulled pinned misses in one captured CUDA graph).
             if (T == 1 && wp.nrow == 0 && wp.seq[l.il] == 0u && overlap_layer_ready(l.il)) {
-                gemv_f32(l.gate_w, d.x, l.n_exp, D, 1, d.glog, 1024, s);
+                router_gemv(l, d.x, D, 1, d.glog, 1024, s);
                 if (!mv(d, {job(l.s1, d.x, d.sg, 1, D, FF), job(l.s3, d.x, d.su, 1, D, FF)}, err)) return false;
                 swiglu(d.sg, d.su, FF, g.lim, d.sh, s);
                 if (!mv(d, {job(l.s2, d.sh, d.sh_out, 1, FF, D)}, err)) return false;
@@ -16588,7 +16645,7 @@ struct Model::Impl {
             // the routing goes to the service thread through the mailbox (a group's lead publishes it, the members
             // make the same plan) while the device runs the shared expert and the VRAM experts (from the plan the
             // router made), and waits for the answer only before the experts' sum
-            gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+            router_gemv(l, d.x, D, T, d.glog, 1024, s);
             const unsigned sq = wp.seq[l.il];
             const int slot = (int) (sq % kRing);
             const bool lead = mi == 0;
@@ -16598,8 +16655,8 @@ struct Model::Impl {
                 if (nx == nullptr) break;
                 const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra)) : std::min(kPicks, nx->k_exp);
                 float* gl = d.glog_a + (size_t) (a - 1) * kWin * 1024;
-                gemv_f32(nx->gate_w, d.x, nx->n_exp, D, T, gl, 1024, s);   // (normed with the next layer's FFN
-                                                                         // weights instead: the same hit rate)
+                router_gemv(*nx, d.x, D, T, gl, 1024, s);   // (normed with the next layer's FFN
+                                                            // weights instead: the same hit rate)
                 route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, reqs + slot, (a - 1) * kAhead1, s);
                 na[a - 1] = m;
             }
@@ -16752,7 +16809,7 @@ struct Model::Impl {
         static const bool metal_gpu_only = std::getenv("DS4_METAL_NO_GPU_ONLY") == nullptr;
         if (metal_gpu_only && l.n_vram == l.n_exp && l.lay.fmt == gg::kFmtMXFP4 && l.vram_tab != nullptr &&
             dump_s == nullptr && !ds4_dbg("DS4_PHASES") && !ds4_dbg("DS4_DBG_MOE")) {
-            gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+            router_gemv(l, d.x, D, T, d.glog, 1024, s);
             route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, D, d.ridx, d.rw,
                           d.plan_ptr, nullptr, 0u, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl, 0, 0);
             if (!mv(d, {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)}, err)) return false;
@@ -16819,7 +16876,7 @@ struct Model::Impl {
         static const bool phases = ds4_dbg("DS4_PHASES");   // debugging: where a decode layer's host time goes
         static double ph[8] = {0}, ph_prev = 0; static long ph_n = 0;
         const double ph0 = phases ? now_ms() : 0.0;
-        gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+        router_gemv(l, d.x, D, T, d.glog, 1024, s);
         VlBits vb = {};
         vb.w[0] = l.mtp ? 0u : wp.vl;
         route(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, d.ridx, d.rw, s, l.gate_bias_vl,
@@ -16837,8 +16894,8 @@ struct Model::Impl {
                 const int il = l.il + a;
                 if (il >= g.nl) break;
                 const Layer& nx = L[(size_t) il];
-                if (nx.nm != 1 || nx.lay.fmt != gg::kFmtMXFP4 || nx.gate_bias == nullptr || nx.gate_w == nullptr) break;
-                gemv_f32(nx.gate_w, d.x, nx.n_exp, D, 1, d.glog_a + (size_t) (a - 1) * kWin * 1024, 1024, s);
+                if (nx.nm != 1 || nx.lay.fmt != gg::kFmtMXFP4 || nx.gate_bias == nullptr || (nx.gate_w == nullptr && nx.gate_wb == nullptr)) break;
+                router_gemv(nx, d.x, D, 1, d.glog_a + (size_t) (a - 1) * kWin * 1024, 1024, s);
                 route(d.glog_a + (size_t) (a - 1) * kWin * 1024, nx.gate_bias, nx.n_exp, nx.k_exp, 1, g.route_scale, d.ridx_a + (a - 1) * kPicks,
                       d.rw_a + (a - 1) * kPicks, s, nullptr, nullptr);
                 CK(cudaMemcpyAsync(h_idx_a + (a - 1) * kPicks, d.ridx_a + (a - 1) * kPicks, (size_t) kPicks * 4, cudaMemcpyDeviceToHost, s));

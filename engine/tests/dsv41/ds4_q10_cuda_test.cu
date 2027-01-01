@@ -11,6 +11,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
 
 #include <cmath>
 #include <cstdint>
@@ -940,6 +941,124 @@ void test_cuda_iq1s_iq1m_q6k() {
     }
 }
 
+// The router's weights in BF16 (the pack keeps ffn.gate_inp as BF16, 384 x 5120): gemv_bf16 on the BF16 bits must be
+// gemv_f32 on the same weights widened to F32, bit for bit, at every T; and the chunk path's gate - cuBLAS on a scratch
+// the BF16 weights were widened into - must be cuBLAS on the F32 weights themselves.
+void test_router_bf16() {
+    namespace ds4 = strata::ds4;
+    std::mt19937 rng(20270101);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+
+    constexpr int N = 384, K = 5120, LDY = 1024, TMAX = 64;   // the router's shape, glog's row stride
+    const size_t n = (size_t) N * K;
+    std::vector<uint16_t> h_wb(n);
+    std::vector<float> h_w32(n);
+    for (size_t i = 0; i < n; ++i) {
+        // a random BF16 value (round to nearest even), and the F32 it stands for: the loader's bf16_to_f32
+        uint32_t u;
+        const float v = fdist(rng);
+        std::memcpy(&u, &v, 4);
+        u += 0x7fffu + ((u >> 16) & 1u);
+        h_wb[i] = (uint16_t) (u >> 16);
+        const uint32_t w = (uint32_t) h_wb[i] << 16;
+        std::memcpy(&h_w32[i], &w, 4);
+    }
+
+    cudaStream_t s = nullptr;
+    uint16_t* d_wb = nullptr;
+    float *d_w32 = nullptr, *d_scratch = nullptr, *d_x = nullptr, *d_yb = nullptr, *d_yf = nullptr, *d_ys = nullptr;
+    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    CK(cudaMalloc(&d_wb, n * 2));
+    CK(cudaMalloc(&d_w32, n * 4));
+    CK(cudaMalloc(&d_scratch, n * 4));
+    CK(cudaMalloc(&d_x, (size_t) TMAX * K * 4));
+    CK(cudaMalloc(&d_yb, (size_t) TMAX * LDY * 4));
+    CK(cudaMalloc(&d_yf, (size_t) TMAX * LDY * 4));
+    CK(cudaMalloc(&d_ys, (size_t) TMAX * LDY * 4));
+    CK(cudaMemcpy(d_wb, h_wb.data(), n * 2, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_w32, h_w32.data(), n * 4, cudaMemcpyHostToDevice));
+
+    std::vector<float> h_x((size_t) TMAX * K), h_yb((size_t) TMAX * LDY), h_yf((size_t) TMAX * LDY), h_ys((size_t) TMAX * LDY);
+    std::vector<float> h_scratch(n);
+    auto fill_x = [&](int T) {
+        for (int i = 0; i < T * K; ++i) h_x[(size_t) i] = fdist(rng);
+        CK(cudaMemcpyAsync(d_x, h_x.data(), (size_t) T * K * 4, cudaMemcpyHostToDevice, s));
+    };
+    auto bit_diffs = [&](const std::vector<float>& a, const std::vector<float>& b, int T) {
+        int d = 0;
+        for (int t = 0; t < T; ++t)
+            for (int r = 0; r < N; ++r)
+                if (std::memcmp(&a[(size_t) t * LDY + r], &b[(size_t) t * LDY + r], 4) != 0) ++d;
+        return d;
+    };
+
+    // 1. the decode / window / short chunk paths: gemv_bf16 vs gemv_f32, bit for bit
+    for (int T : {1, 2, 8, 16}) {
+        fill_x(T);
+        CK(cudaMemsetAsync(d_yb, 0xff, (size_t) T * LDY * 4, s));
+        CK(cudaMemsetAsync(d_yf, 0xff, (size_t) T * LDY * 4, s));
+        ds4::gemv_bf16(d_wb, d_x, N, K, T, d_yb, LDY, s);
+        ds4::gemv_f32(d_w32, d_x, N, K, T, d_yf, LDY, s);
+        CK(cudaMemcpyAsync(h_yb.data(), d_yb, (size_t) T * LDY * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaMemcpyAsync(h_yf.data(), d_yf, (size_t) T * LDY * 4, cudaMemcpyDeviceToHost, s));
+        CK(cudaStreamSynchronize(s));
+        const int bd = bit_diffs(h_yb, h_yf, T);
+        CHECK(bd == 0, "router gemv_bf16 vs gemv_f32 T=%d bit_diffs=%d", T, bd);
+        // the untouched tail of each row (the rows are 1024 apart, the router has N) must stay as it was
+        int strays = 0;
+        for (int t = 0; t < T; ++t)
+            for (int r = N; r < LDY; ++r)
+                if (std::memcmp(&h_yb[(size_t) t * LDY + r], &h_yf[(size_t) t * LDY + r], 4) != 0) ++strays;
+        CHECK(strays == 0, "router gemv_bf16 T=%d wrote %d values past N", T, strays);
+        double max_err = 0.0, sum_abs = 0.0;
+        for (int t = 0; t < T; ++t)
+            for (int r = 0; r < N; ++r) {
+                double acc = 0.0;
+                for (int k = 0; k < K; ++k) acc += (double) h_w32[(size_t) r * K + k] * (double) h_x[(size_t) t * K + k];
+                max_err = std::max(max_err, std::abs((double) h_yb[(size_t) t * LDY + r] - acc));
+                sum_abs += std::abs((double) h_yb[(size_t) t * LDY + r]);
+            }
+        CHECK(max_err < 1e-3, "router gemv_bf16 T=%d vs FP64 max_err=%g", T, max_err);
+        CHECK(sum_abs > 0.0, "router gemv_bf16 T=%d wrote nothing", T);
+        std::printf("  [GPU router BF16] T=%d gemv_bf16 vs gemv_f32 bit_diffs=%d fp64_err=%.3e PASS\n", T, bd, max_err);
+    }
+
+    // 2. the chunk path (T >= 32): cuBLAS on the widened scratch vs cuBLAS on the F32 weights
+    cublasHandle_t blas = nullptr;
+    if (cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(blas, s) != CUBLAS_STATUS_SUCCESS) {
+        CHECK(false, "cublasCreate / cublasSetStream failed");
+        cublasDestroy(blas);
+        blas = nullptr;
+    }
+    if (blas != nullptr) {
+        const float one = 1.0f, zero = 0.0f;
+        for (int T : {32, 64}) {
+            fill_x(T);
+            CK(cudaMemsetAsync(d_ys, 0xff, (size_t) T * LDY * 4, s));
+            CK(cudaMemsetAsync(d_yf, 0xff, (size_t) T * LDY * 4, s));
+            ds4::bf16_widen(d_wb, d_scratch, n, s);
+            const cublasStatus_t st1 = cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &one, d_scratch, K, d_x, K, &zero, d_ys, LDY);
+            const cublasStatus_t st2 = cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &one, d_w32, K, d_x, K, &zero, d_yf, LDY);
+            CHECK(st1 == CUBLAS_STATUS_SUCCESS && st2 == CUBLAS_STATUS_SUCCESS, "router cublasSgemm T=%d status %d / %d", T, (int) st1, (int) st2);
+            CK(cudaMemcpyAsync(h_ys.data(), d_ys, (size_t) T * LDY * 4, cudaMemcpyDeviceToHost, s));
+            CK(cudaMemcpyAsync(h_yf.data(), d_yf, (size_t) T * LDY * 4, cudaMemcpyDeviceToHost, s));
+            CK(cudaMemcpyAsync(h_scratch.data(), d_scratch, n * 4, cudaMemcpyDeviceToHost, s));
+            CK(cudaStreamSynchronize(s));
+            const bool widened = std::memcmp(h_scratch.data(), h_w32.data(), n * 4) == 0;
+            CHECK(widened, "router bf16_widen T=%d: the scratch is not the F32 weights", T);
+            const int bd = bit_diffs(h_ys, h_yf, T);
+            CHECK(bd == 0, "router cuBLAS on the widened scratch vs on F32 weights T=%d bit_diffs=%d", T, bd);
+            std::printf("  [GPU router BF16] T=%d cuBLAS(widened scratch) vs cuBLAS(F32) bit_diffs=%d widened=%d PASS\n",
+                        T, bd, (int) widened);
+        }
+        cublasDestroy(blas);
+    }
+
+    cudaFree(d_wb); cudaFree(d_w32); cudaFree(d_scratch); cudaFree(d_x);
+    cudaFree(d_yb); cudaFree(d_yf); cudaFree(d_ys);
+    CK(cudaStreamDestroy(s));
+}
+
 void bench_q10_1214() {
     namespace iq = strata::ds4::gguf::iq;
 
@@ -1241,6 +1360,7 @@ int main(int argc, char** argv) {
     test_cuda_engram_3formats();
     test_cuda_q5k_and_wmma();
     test_cuda_iq1s_iq1m_q6k();
+    test_router_bf16();
     test_sparse_attn_partial_tile_finite();
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);

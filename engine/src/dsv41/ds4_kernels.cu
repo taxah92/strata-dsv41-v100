@@ -582,6 +582,43 @@ __global__ void __launch_bounds__(kThreads) gemv_f32_kernel(const float* __restr
     if (lane == 0) y[(size_t) t * ldy + row] = acc;
 }
 
+#if !defined(STRATA_METAL)
+// ---------------------------------------------------------------- gemv over BF16 weights, a warp a row (the router, when the pack keeps it in BF16)
+// gemv_f32_kernel's loop with the weights widened on the fly: a BF16 value is an F32 one with its low 16 bits zero (the
+// same shift the loader's bf16_to_f32 does on the host), so the FMAs come in the same order on the same F32 values and
+// the logits are gemv_f32's bit for bit - at half the weight bytes.
+__global__ void __launch_bounds__(kThreads) gemv_bf16_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x,
+                                                             int n, int k, float* __restrict__ y, int ldy) {
+    const int row = blockIdx.x * (kThreads / 32) + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31, t = blockIdx.y;
+    if (row >= n) return;
+    const uint2* w = (const uint2*) (W + (size_t) row * k);   // (4 weights: 8 bytes where the F32 kernel reads 16)
+    const float4* xv = (const float4*) (x + (size_t) t * k);
+    float acc = 0.0f;
+    for (int c = lane; c < k / 4; c += 32) {
+        const uint2 h = w[c];
+        const float4 a = make_float4(bf16f((uint16_t) h.x), bf16f((uint16_t) (h.x >> 16)), bf16f((uint16_t) h.y),
+                                     bf16f((uint16_t) (h.y >> 16)));
+        const float4 b = xv[c];
+        acc = fmaf(a.x, b.x, acc);
+        acc = fmaf(a.y, b.y, acc);
+        acc = fmaf(a.z, b.z, acc);
+        acc = fmaf(a.w, b.w, acc);
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) y[(size_t) t * ldy + row] = acc;
+}
+
+// ---------------------------------------------------------------- BF16 weights widened to F32
+// W32[i] = the F32 value of W[i], n values: the chunk path's router GEMM is cuBLAS's F32 one, so BF16 weights are widened
+// into a scratch first (allocated at load: nothing here allocates or synchronises, so it records into a graph as well).
+__global__ void __launch_bounds__(kThreads) bf16_widen_kernel(const uint16_t* __restrict__ W, float* __restrict__ W32,
+                                                              size_t n) {
+    const size_t stride = (size_t) gridDim.x * kThreads;
+    for (size_t i = (size_t) blockIdx.x * kThreads + threadIdx.x; i < n; i += stride) W32[i] = bf16f(W[i]);
+}
+#endif
+
 // ---------------------------------------------------------------- the router
 // A pick that never came out: every score left is NaN (the gate's input went non-finite), so nothing beat -FLT_MAX and the
 // index is still the 0x7fffffff it started as - and the next line read sc[0x7fffffff] (shared memory), then vram[0x7fffffff] /
@@ -2888,6 +2925,16 @@ void gemv_f32(const float* W, const float* x, int n, int k, int T, float* y, int
 #endif
     if (T > 0) strata_ds4_launch(gemv_f32_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
 }
+
+#if !defined(STRATA_METAL)
+void gemv_bf16(const uint16_t* W, const float* x, int n, int k, int T, float* y, int ldy, cudaStream_t s) {
+    if (T > 0) strata_ds4_launch(gemv_bf16_kernel, dim3(cdiv(n, kThreads / 32), T), kThreads, 0, s, W, x, n, k, y, ldy);
+}
+
+void bf16_widen(const uint16_t* W, float* W32, size_t n, cudaStream_t s) {
+    if (n > 0) strata_ds4_launch(bf16_widen_kernel, dim3(std::min(cdiv((int) n, kThreads), 4096)), kThreads, 0, s, W, W32, n);
+}
+#endif
 
 void route(const float* logits, const float* bias, int n, int k, int T, float route_scale, int* idx, float* w,
            cudaStream_t s, const float* bias_vl, const VlBits* vl) {
