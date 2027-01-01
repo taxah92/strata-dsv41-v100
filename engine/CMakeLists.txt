@@ -183,6 +183,32 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME ds4_q10_cuda_test COMMAND ds4_q10_cuda_test)
   set_tests_properties(ds4_q10_cuda_test PROPERTIES SKIP_RETURN_CODE 77)
 
+  # Dense matvec micro-benchmark on the model's shapes (the same sources and libraries as ds4_q10_cuda_test).
+  # Not a ctest test: it creates a CUDA context and holds up to ~0.5 GB of VRAM, so it is run by hand
+  # (engine/tests/dsv41/ds4_dense_bench.cu's header):
+  #   cmake --build build-engine --target ds4_dense_bench -j 6
+  #   ./build-engine/ds4_dense_bench --device 0 --json dense_bench.json
+  add_executable(ds4_dense_bench
+    "${_tests_dir}/ds4_dense_bench.cu"
+    "${_dsv41_dir}/ds4_iq.cu"
+    "${_dsv41_dir}/ds4_gguf.cu"
+    "${_dsv41_dir}/ds4_kernels.cu"
+  )
+  target_include_directories(ds4_dense_bench PRIVATE
+    "${_dsv41_dir}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+  )
+  target_compile_options(ds4_dense_bench PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>
+  )
+  target_link_libraries(ds4_dense_bench PRIVATE
+    strata_dsv41_host
+    strata_dsv41_kernels
+    CUDA::cudart
+    Threads::Threads
+  )
+  set_target_properties(ds4_dense_bench PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
   foreach(_t ds4_chunk_unwind_test ds4_sched_test ds4_rules_test)
     add_executable(${_t} "${_tests_dir}/${_t}.cpp")
     target_include_directories(${_t} PRIVATE
