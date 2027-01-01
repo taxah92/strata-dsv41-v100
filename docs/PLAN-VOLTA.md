@@ -110,12 +110,17 @@ After **Wave 0** (config-only tuning, deployed to prod 2026-12-31):
 
 ---
 
-### Phase 4 — Volta `sm_70` Tensor Core `sparse_attn` for Long Context (8K → 1M)
+### Phase 4 — Volta `sm_70` Tensor Core `sparse_attn` for Long Context (8K → 1M) — **Step 4.1 COMPLETED (2027-01-01)**
 
 #### Step 4.1 — `sparse_attn_v70_mma_kernel`
 - **Targets:** `engine/src/dsv41/ds4_kernels.cu` (native Volta `mma.m8n8k4` / `wmma` counterpart to `sm_80+` `sparse_attn_wmma_cuda_kernel`, unpacking `kKvFp4` + `BF16` window on the fly, kill-switch `STRATA_DS4_FA_V70=0`).
 - **Reuse from `strata-v100-parallels`:** `qsa_prompt_attn.cu` & `qsa_decode_attn.cu` Volta `mma.m8n8k4` attention patterns.
 - **Expected gain:** `sparse attention` stage **3–5× faster** (`3.57 s → ~0.8–1.0 s` on 8K); combined with Step 3.2, 8K–32K prefill reaches **1,000–1,300+ tok/s**.
+- **Done (branch `feat/v70-sparse-attn`, merged to `main` as `db604d2`, prod since 2027-01-01 17:45 +05):**
+  - `engine/src/dsv41/ds4_attn_v70.cuh` (415 lines): `sparse_attn_v70_mma_kernel<bool SPLIT_HL>` — CTA = 1 query × 16 heads, 256 threads, 16-key tile, FP4→FP16 unpack on the fly, FP32 online softmax with sinks, 2-pass `hi+lo` by default. Hook in `sparse_attn()` after the sm_80+ branch (`gen != 0`, `T ≥ 16`, `heads % 16 == 0`); the decode path is untouched. `STRATA_DS4_FA_V70=0` keeps the scalar kernel, `STRATA_DS4_FA_V70_SPLIT=0` selects single-pass.
+  - Gates: parity against the scalar kernel on 48 shapes — `hi+lo` `rel_l2` 2.089e-06, single 1.775e-03; `cuobjdump` `REG:128 STACK:0 LOCAL:0` (SMEM 42 944 / 25 792 B, 2 CTA/SM); memcheck / initcheck / synccheck 0 errors; racecheck 0 hazards (272 s, reduced set).
+  - Kernel bench (8192 queries × 64 heads × 640 keys): scalar 145.3 ms (4.73 TFLOPS), single 36.4 ms (18.9 TFLOPS, ×4.0), `hi+lo` 44.2 ms (15.5 TFLOPS, ×3.3).
+  - Engine ABBA (14.7K prefill, 3 cold prompts per arm, median): scalar 752.4 tok/s → `hi+lo` **941.4 tok/s (+25 %)**, single 962.4 tok/s. Prod smoke: 14.7K prefill 911.5 tok/s (was 715.1), free VRAM after the prompt 450/462 MiB, ECC `0/0`. Rollback: `bin/strata-dsv41.bak-20270101-pre-attn-v70` or `STRATA_DS4_FA_V70=0`.
 
 ---
 
@@ -139,6 +144,8 @@ After **Wave 0** (config-only tuning, deployed to prod 2026-12-31):
 | After **Phase 2** (`Q8_0`/`BF16` router + `Q5_K` Volta TC + grouped `wo_a`) | **~68–76 tok/s** | ~700–750 tok/s |
 | After **Phase 3** (`Q1_0`/`IQ1_S` Volta TC decode + prefill) | **~75–85 tok/s** | ~850–950 tok/s |
 | After **Phase 4** (Volta TC `sparse_attn`) | **~75–85 tok/s** | **~1,000–1,300+ tok/s** |
+
+Measured after **Step 4.1** (in prod): decode unchanged, prefill **~940 tok/s** on 14.7K (was ~750). The remaining prefill gap to ~1,000+ is Step 3.2 (expert kernels, see §5.2).
 
 > The Phase 2 / 3 decode targets are being revised: the measurements in §5 show that dense Q5_K matvecs are only ~9–25 % of a DSpark verify window. Prefill targets stand.
 
