@@ -9835,9 +9835,40 @@ struct Model::Impl {
             std::fflush(stderr);
             std::abort();
         }
-        // Finer 32-row blocks for 16-row Q1_0 LUT kernels eliminate tail load imbalance; keep 64-row blocks for IQ/K-quant dot_x4/mt.
-        const int RB_G = (fm.tg == gg::kTypeQ1_0) ? 32 : 64;
-        const int RB_D = (fm.td == gg::kTypeQ1_0) ? 32 : 64;
+        // Dynamic row-block granularity eliminates tail load imbalance across high-core-count CPUs
+        // (e.g. 30-core EPYC) when ne is small (1..4 experts/layer) or entries have mixed token counts.
+        int RB_G = (fm.tg == gg::kTypeQ1_0) ? 32 : 64;
+        int RB_D = (fm.td == gg::kTypeQ1_0) ? 32 : 64;
+        if (fm.tg != gg::kTypeQ1_0 && !pools.empty()) {
+            const int nthr = pools[0]->size();
+            if (nthr >= 16) {
+                if (ne <= 2) RB_G = 16;
+                else if (ne == 3) RB_G = 24;
+                else if (ne <= 6) RB_G = 32;
+            }
+        }
+        if (fm.td != gg::kTypeQ1_0 && !pools.empty()) {
+            const int nthr = pools[0]->size();
+            if (nthr >= 16 && ne <= 3) RB_D = 32;
+        }
+        static const int env_iq_rb = std::getenv("DS4_IQ_RB") ? std::atoi(std::getenv("DS4_IQ_RB")) : 0;
+        if (env_iq_rb >= 8 && env_iq_rb <= 128 && (env_iq_rb & 7) == 0) {
+            RB_G = env_iq_rb;
+            RB_D = env_iq_rb;
+        }
+        // Longest-processing-time-first ordering (bit-identical: slots/sums unchanged) avoids tail stragglers
+        // when one expert has nt=4..8 tokens and another has nt=1.
+        int lpt_ord[kWin * kPicks];
+        if (ord == nullptr && ne > 1 && ne <= kWin * kPicks) {
+            bool mixed_n = false;
+            for (int i = 1; i < ne; ++i)
+                if (ents[(size_t) i].n != ents[0].n) { mixed_n = true; break; }
+            if (mixed_n) {
+                for (int i = 0; i < ne; ++i) lpt_ord[i] = i;
+                std::stable_sort(lpt_ord, lpt_ord + ne, [&](int a, int b) { return ents[(size_t) a].n > ents[(size_t) b].n; });
+                ord = lpt_ord;
+            }
+        }
         const int GB = (FFh + RB_G - 1) / RB_G, DB = (Eh + RB_D - 1) / RB_D;
         static double t_pre = 0, t_q1 = 0, t_r1 = 0, t_q2 = 0, t_r2 = 0; static long n_calls = 0; static bool reg = false;
         if (ds4_dbg("DS4_CPU_LOG") && !reg) { reg = true; std::atexit([] { std::fprintf(stderr, "cpu_experts_iq phases (ms over %ld calls): prefetch %.1f, quant1 %.1f, gate_up %.1f, quant2 %.1f, down %.1f\n", n_calls, t_pre, t_q1, t_r1, t_q2, t_r2); }); }
@@ -9902,15 +9933,25 @@ struct Model::Impl {
         };
         {
             bool done[kWin] = {};
+            int xq_tok[kWin + kSlots];
+            int xq_idx[kWin + kSlots];
+            int n_xq = 0;
             for (const Ent& en : ents)
                 for (int i = 0; i < en.n; ++i) {
                     const int t = en.tok[i];
                     if (t < kWin && done[t]) continue;
                     if (t < kWin) done[t] = true;
-                    uint8_t* dst = x_act(en, i);
-                    gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, dst);
-                    if (gu_q10) gg::q10_prepare_act_lut(dst, E, x_lut(en, i));
+                    xq_tok[n_xq] = t;
+                    xq_idx[n_xq] = x_slot_idx(en, i);
+                    ++n_xq;
                 }
+            auto fxq = [&](int j) {
+                uint8_t* dst = aq + (size_t) xq_idx[j] * E * 4;
+                gg::iq_cpu_quant(fm.gu_act, x + (size_t) xq_tok[j] * ldx, E, dst);
+                if (gu_q10) gg::q10_prepare_act_lut(dst, E, lut_base + (size_t) xq_idx[j] * lut_stride);
+            };
+            if (n_xq >= 4 && !pools.empty()) pools[0]->run(n_xq, fxq);
+            else for (int j = 0; j < n_xq; ++j) fxq(j);
         }
         double tq1 = now_ms(); if (cpulog) t_q1 += tq1 - tp1;
         std::function<void(int)> f[4];
@@ -9939,8 +9980,9 @@ struct Model::Impl {
             int hq_slots[kSlots];
             for (const Ent& en : ents)
                 for (int i = 0; i < en.n; ++i) hq_slots[n_hq++] = en.slot0 + i;
-            if (n_hq >= 2 && !pools.empty()) {
+            if (n_hq >= 4 && !pools.empty()) {
                 // Run once on pool 0 only (avoids duplicate writes and cross-socket cache-line ping-pong when NH > 1).
+                // Threshold >= 4 avoids paying a 30-thread pool barrier for 1-3 short (2304-elem) AVX2 quantizations.
                 auto fq0 = [&](int j) {
                     const int sl = hq_slots[j];
                     uint8_t* hdst = aq + (size_t) (kWin + sl) * E * 4;
@@ -11336,17 +11378,17 @@ struct Model::Impl {
                     lt.n_cpu = (int) ents.size();
                     const int D = g.dim;
                     for (int t = 0; t < T; ++t) {
-                        bool any = false;
-                        for (int sl = 0; sl < nslots; ++sl) any = any || tok_of[sl] == t;
-                        if (!any) continue;
-                        float* __restrict__ o = rp.part[t];
-                        for (int e = 0; e < D; ++e) o[e] = 0.0f;
+                        const float* ys[kWin * kPicks];
+                        float ws[kWin * kPicks];
+                        int k_sl = 0;
                         for (int sl = 0; sl < nslots; ++sl) {
                             if (tok_of[sl] != t) continue;
-                            const float* __restrict__ y = c_yd.data() + (size_t) sl * D;
-                            const float wsl = wv[sl];
-                            for (int e = 0; e < D; ++e) o[e] += wsl * y[e];
+                            ys[k_sl] = c_yd.data() + (size_t) sl * D;
+                            ws[k_sl] = wv[sl];
+                            ++k_sl;
                         }
+                        if (k_sl == 0) continue;
+                        gg::gg_cpu_weighted_sum(rp.part[t], D, ys, ws, k_sl);
                         rp.cpu[t] = 1;
                     }
                     st.cpu_ms += now_ms() - tc;

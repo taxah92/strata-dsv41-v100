@@ -18,6 +18,9 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#endif
 
 namespace strata::ds4::gguf {
 namespace {
@@ -70,7 +73,9 @@ void dots(int type, const uint8_t* w, size_t rb, int n, const void* const* act, 
     }
     const CachedType c = cached_type(type);
     if (dbg()) std::fprintf(stderr, "ds4 cpu dots type %d n %d rows %d..%d nt %d\n", type, n, r0, r1, nt);
-    if (nt >= 2 && c.dot_mt && c.dot_mt->fn) {
+    // Use multi-row dot_mt for nt >= 2 AND for nt == 1 when computing >= 8 rows:
+    // avoids per-4-row prep overhead on IQ1_S and unlocks IQ1_M's +1.43x multi-row kernel at nt == 1.
+    if (c.dot_mt && c.dot_mt->fn && (nt >= 2 || (r1 - r0) >= 8)) {
         c.dot_mt->fn(n, w, rb, act, nt, out, r0, r1, 1.0f);
         return;
     }
@@ -168,11 +173,108 @@ void gg_cpu_quant(int act, const float* x, int k, void* dst) {
 
 void gg_cpu_set_iq256(int) {}
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,fma")))
+static inline __m256 fast_exp_avx2(__m256 x) {
+    // Cody-Waite range reduction + degree-6 polynomial on [-ln(2)/2, ln(2)/2] (< 2 ULP rel error).
+    const __m256 vmin = _mm256_set1_ps(-87.33654475f);
+    const __m256 vmax = _mm256_set1_ps(87.33654475f);
+    x = _mm256_min_ps(_mm256_max_ps(x, vmin), vmax);
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693359375f);
+    const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
+    const __m256 n = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m256 r = _mm256_fnmadd_ps(n, ln2_lo, _mm256_fnmadd_ps(n, ln2_hi, x));
+    __m256 p = _mm256_set1_ps(1.38888889e-3f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.33333377e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.16666679e-2f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.66666672e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.00000000e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    const __m256i exp_i = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(p, _mm256_castsi256_ps(exp_i));
+}
+
+__attribute__((target("avx2,fma")))
+static void swiglu_avx2(float* __restrict__ dst, const float* __restrict__ up, int nr, float limit) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 vlim = _mm256_set1_ps(limit);
+    const __m256 vnlim = _mm256_set1_ps(-limit);
+    int i = 0;
+    if (limit > 0.0f) {
+        for (; i + 8 <= nr; i += 8) {
+            __m256 g = _mm256_min_ps(_mm256_loadu_ps(dst + i), vlim);
+            __m256 u = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(up + i), vnlim), vlim);
+            __m256 e = fast_exp_avx2(_mm256_sub_ps(zero, g));
+            __m256 res = _mm256_mul_ps(_mm256_div_ps(g, _mm256_add_ps(one, e)), u);
+            _mm256_storeu_ps(dst + i, res);
+        }
+    } else {
+        for (; i + 8 <= nr; i += 8) {
+            __m256 g = _mm256_loadu_ps(dst + i);
+            __m256 u = _mm256_loadu_ps(up + i);
+            __m256 e = fast_exp_avx2(_mm256_sub_ps(zero, g));
+            __m256 res = _mm256_mul_ps(_mm256_div_ps(g, _mm256_add_ps(one, e)), u);
+            _mm256_storeu_ps(dst + i, res);
+        }
+    }
+    for (; i < nr; ++i) {
+        float g = dst[i];
+        float u = up[i];
+        if (limit > 0.0f) {
+            g = g < limit ? g : limit;
+            u = u < -limit ? -limit : (u > limit ? limit : u);
+        }
+        dst[i] = g / (1.0f + std::exp(-g)) * u;
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static void weighted_sum_avx2(float* __restrict__ out, int n, const float* const* ys, const float* ws, int k) {
+    int e = 0;
+    for (; e + 32 <= n; e += 32) {
+        const float* y0 = ys[0] + e;
+        const __m256 w0 = _mm256_set1_ps(ws[0]);
+        __m256 a0 = _mm256_mul_ps(w0, _mm256_loadu_ps(y0 +  0));
+        __m256 a1 = _mm256_mul_ps(w0, _mm256_loadu_ps(y0 +  8));
+        __m256 a2 = _mm256_mul_ps(w0, _mm256_loadu_ps(y0 + 16));
+        __m256 a3 = _mm256_mul_ps(w0, _mm256_loadu_ps(y0 + 24));
+        for (int s = 1; s < k; ++s) {
+            const float* ys_e = ys[s] + e;
+            const __m256 w = _mm256_set1_ps(ws[s]);
+            a0 = _mm256_fmadd_ps(w, _mm256_loadu_ps(ys_e +  0), a0);
+            a1 = _mm256_fmadd_ps(w, _mm256_loadu_ps(ys_e +  8), a1);
+            a2 = _mm256_fmadd_ps(w, _mm256_loadu_ps(ys_e + 16), a2);
+            a3 = _mm256_fmadd_ps(w, _mm256_loadu_ps(ys_e + 24), a3);
+        }
+        _mm256_storeu_ps(out + e +  0, a0);
+        _mm256_storeu_ps(out + e +  8, a1);
+        _mm256_storeu_ps(out + e + 16, a2);
+        _mm256_storeu_ps(out + e + 24, a3);
+    }
+    for (; e + 8 <= n; e += 8) {
+        __m256 a = _mm256_mul_ps(_mm256_set1_ps(ws[0]), _mm256_loadu_ps(ys[0] + e));
+        for (int s = 1; s < k; ++s) {
+            a = _mm256_fmadd_ps(_mm256_set1_ps(ws[s]), _mm256_loadu_ps(ys[s] + e), a);
+        }
+        _mm256_storeu_ps(out + e, a);
+    }
+    for (; e < n; ++e) {
+        float a = ws[0] * ys[0][e];
+        for (int s = 1; s < k; ++s) a += ws[s] * ys[s][e];
+        out[e] = a;
+    }
+}
+#endif
+
 void gg_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                     float* const* ff, int r0, int r1, float limit) {
     constexpr int kMaxTok = 64;
-    static thread_local std::vector<float> tmp[kMaxTok];
-    float* uo[kMaxTok];
+    constexpr int kStackRows = 64;
+    constexpr int kStackToks = 16;
+    if (nt <= 0 || r0 >= r1) return;
     if (nt > kMaxTok) {
         for (int t0 = 0; t0 < nt; t0 += kMaxTok) {
             gg_cpu_gate_up(f, gate, up, act + t0, (nt - t0 < kMaxTok) ? (nt - t0) : kMaxTok,
@@ -180,27 +282,69 @@ void gg_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
         }
         return;
     }
+    const int nr = r1 - r0;
+    alignas(32) float ustack[kStackToks][kStackRows];
+    static thread_local std::vector<float> tmp[kMaxTok];
+    float* go[kMaxTok];
+    float* uo[kMaxTok];
+    const bool use_stack = (nt <= kStackToks && nr <= kStackRows);
     for (int t = 0; t < nt; ++t) {
-        tmp[t].resize(static_cast<size_t>(r1));
-        uo[t] = tmp[t].data();
+        go[t] = ff[t] + r0;
+        if (use_stack) {
+            uo[t] = ustack[t];
+        } else {
+            if (tmp[t].size() < static_cast<size_t>(nr)) tmp[t].resize(static_cast<size_t>(nr));
+            uo[t] = tmp[t].data();
+        }
     }
-    dots(f.tg, gate, f.gu_row, f.n_embd, act, nt, ff, r0, r1);
-    dots(f.tg, up, f.gu_row, f.n_embd, act, nt, uo, r0, r1);
+    const uint8_t* gate_off = gate + static_cast<size_t>(r0) * f.gu_row;
+    const uint8_t* up_off = up + static_cast<size_t>(r0) * f.gu_row;
+    dots(f.tg, gate_off, f.gu_row, f.n_embd, act, nt, go, 0, nr);
+    dots(f.tg, up_off, f.gu_row, f.n_embd, act, nt, uo, 0, nr);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool use_avx2 = sq::caps().avx2;
+    if (use_avx2) {
+        for (int t = 0; t < nt; ++t) swiglu_avx2(go[t], uo[t], nr, limit);
+        return;
+    }
+#endif
     for (int t = 0; t < nt; ++t) {
-        for (int r = r0; r < r1; ++r) {
-            float g = ff[t][r];
-            float u = uo[t][r];
+        float* dst = go[t];
+        const float* up_row = uo[t];
+        for (int i = 0; i < nr; ++i) {
+            float g = dst[i];
+            float u = up_row[i];
             if (limit > 0.0f) {
                 g = g < limit ? g : limit;
                 u = u < -limit ? -limit : (u > limit ? limit : u);
             }
-            ff[t][r] = g / (1.0f + std::exp(-g)) * u;
+            dst[i] = g / (1.0f + std::exp(-g)) * u;
         }
     }
 }
 
 void gg_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
     dots(f.td, down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
+}
+
+void gg_cpu_weighted_sum(float* out, int n, const float* const* ys, const float* ws, int k) {
+    if (n <= 0) return;
+    if (k <= 0) {
+        std::memset(out, 0, static_cast<size_t>(n) * sizeof(float));
+        return;
+    }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    static const bool use_avx2 = sq::caps().avx2;
+    if (use_avx2) {
+        weighted_sum_avx2(out, n, ys, ws, k);
+        return;
+    }
+#endif
+    for (int e = 0; e < n; ++e) {
+        float a = ws[0] * ys[0][e];
+        for (int s = 1; s < k; ++s) a += ws[s] * ys[s][e];
+        out[e] = a;
+    }
 }
 
 bool gg_row_to_bf16(int type, const uint8_t* row, int k, uint16_t* out) {

@@ -1594,6 +1594,132 @@ void dot_iq2_xs_q8_K_mt_avx2(int n, const void* w_base, size_t row_bytes, const 
 
 
 // ============================================================================================================================================
+// IQ2_S x Q8_K : 82-byte blocks: d half (0), qs[64] (2: low 32B grid idx, high 32B sign bits), qh[8] (66), scales[8] (74)
+// Vectorized sign-bit expansion via single vpshufb + vpand + vpaddb (reused across all T tokens via single vpsignb),
+// fused vmovsd+vmovhpd grid loads (iq_load4_64), and shared scale unpack across T tokens.
+// Bit-identical (0-ULP) to avx2::dot_iq2_s_q8_K for all inputs including -128 activation wrap.
+// ============================================================================================================================================
+namespace d2_ {
+
+alignas(32) static const uint8_t k_iq2s_sign_mask1[32] = {
+    0, 0, 0, 0, 0, 0, 0, 0,  1, 1, 1, 1, 1, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2,  3, 3, 3, 3, 3, 3, 3, 3,
+};
+
+template <int T>
+void iq2_s_rows_mt_T(int nb, const uint8_t* w0, size_t row_bytes, const block_q8_K* const* acts,
+                     float* const* out, int r0, int r1, float scale) {
+    const __m128i m4 = _mm_set1_epi8(0x0f);
+    const __m128i m1 = _mm_set1_epi8(1);
+    const __m256i mask1 = _mm256_load_si256((const __m256i*)k_iq2s_sign_mask1);
+    const __m256i bitsel = _mm256_set1_epi64x((long long)0x8040201008040201ULL);
+    const __m256i k7f = _mm256_set1_epi8(0x7F);
+
+    for (int r = r0; r < r1; ++r) {
+        if (nb <= 0) {
+            for (int t = 0; t < T; ++t) out[t][r] = 0.0f * scale;
+            continue;
+        }
+        const block_iq2_s* x = (const block_iq2_s*)(w0 + (size_t)r * row_bytes);
+        if (r + 1 < r1) _mm_prefetch((const char*)(w0 + (size_t)(r + 1) * row_bytes), _MM_HINT_T0);
+        __m256 accf[T];
+        for (int t = 0; t < T; ++t) accf[t] = _mm256_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            _mm_prefetch((const char*)(x + i + 6), _MM_HINT_T0);
+            const uint8_t* qs = x[i].qs;
+            const uint8_t* qh = x[i].qh;
+            const uint8_t* signs = x[i].qs + QK_K / 8;
+
+            uint64_t aux64;
+            std::memcpy(&aux64, x[i].scales, 8);
+            const __m128i scales8 = _mm_add_epi8(
+                _mm_slli_epi16(_mm_and_si128(_mm_set_epi64x((long long)(aux64 >> 4), (long long)aux64), m4), 1), m1);
+            const __m256i scales16 = _mm256_cvtepi8_epi16(scales8);
+
+            __m256i sum0[T];
+            __m256i sum1[T];
+            for (int t = 0; t < T; ++t) {
+                sum0[t] = _mm256_setzero_si256();
+                sum1[t] = _mm256_setzero_si256();
+            }
+            D2_UNROLL8
+            for (int c = 0; c < 8; ++c) {
+                const uint8_t* ip = qs + 4 * c;
+                const uint32_t qhc = qh[c];
+                const __m256i g = iq_load4_64(iq2s_grid,
+                    (uint32_t)ip[0] | ((qhc << 8) & 0x300u),
+                    (uint32_t)ip[1] | ((qhc << 6) & 0x300u),
+                    (uint32_t)ip[2] | ((qhc << 4) & 0x300u),
+                    (uint32_t)ip[3] | ((qhc << 2) & 0x300u));
+                uint32_t sb;
+                std::memcpy(&sb, signs + 4 * c, 4);
+                const __m256i sg = _mm256_add_epi8(
+                    _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32((int)sb), mask1), bitsel), k7f);
+                const __m256i sc = _mm256_shuffle_epi8(scales16, _mm256_load_si256((const __m256i*)k_iq2xs_sc_shuf[c]));
+                for (int t = 0; t < T; ++t) {
+                    const __m256i q8s = _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*)(acts[t][i].qs + 32 * c)), sg);
+                    const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(g, q8s), sc);
+                    if (c & 1) sum1[t] = _mm256_add_epi32(sum1[t], p);
+                    else sum0[t] = _mm256_add_epi32(sum0[t], p);
+                }
+            }
+            const float dx = h2f(x[i].d);
+            for (int t = 0; t < T; ++t) {
+                accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * acts[t][i].d),
+                                          _mm256_cvtepi32_ps(_mm256_add_epi32(sum0[t], sum1[t])), accf[t]);
+            }
+        }
+        for (int t = 0; t < T; ++t) out[t][r] = (0.125f * hsum_float_8(accf[t])) * scale;
+    }
+}
+
+}  // namespace d2_
+
+void dot_iq2_s_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
+    assert(n % QK_K == 0);
+    const block_q8_K* ap[1] = {(const block_q8_K*)vy};
+    float* op[1] = {s};
+    d2_::iq2_s_rows_mt_T<1>(n / QK_K, (const uint8_t*)vx, 0, ap, op, 0, 1, 1.0f);
+}
+
+void dot_iq2_s_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT a) {
+    assert(n % QK_K == 0);
+    const block_q8_K* ap[1] = {(const block_q8_K*)a};
+    float* op[1] = {out};
+    d2_::iq2_s_rows_mt_T<1>(n / QK_K, (const uint8_t*)w_base, row_bytes, ap, op, 0, 4, 1.0f);
+}
+
+void dot_iq2_s_q8_K_mt_avx2(int n, const void* w_base, size_t row_bytes, const void* const* acts, int nt,
+                            float* const* out, int r0, int r1, float scale) {
+    assert(n % QK_K == 0);
+    if (nt <= 0 || r0 >= r1) return;
+    const int nb = n / QK_K;
+    const uint8_t* w0 = (const uint8_t*)w_base;
+    constexpr int kRowTile = 128;
+    for (int rb0 = r0; rb0 < r1; rb0 += kRowTile) {
+        const int rb1 = (rb0 + kRowTile < r1) ? (rb0 + kRowTile) : r1;
+        int t = 0;
+        for (; t + 4 <= nt; t += 4) {
+            const block_q8_K* ap[4] = {(const block_q8_K*)acts[t], (const block_q8_K*)acts[t + 1],
+                                       (const block_q8_K*)acts[t + 2], (const block_q8_K*)acts[t + 3]};
+            d2_::iq2_s_rows_mt_T<4>(nb, w0, row_bytes, ap, out + t, rb0, rb1, scale);
+        }
+        const int rem = nt - t;
+        if (rem == 3) {
+            const block_q8_K* ap[3] = {(const block_q8_K*)acts[t], (const block_q8_K*)acts[t + 1], (const block_q8_K*)acts[t + 2]};
+            d2_::iq2_s_rows_mt_T<3>(nb, w0, row_bytes, ap, out + t, rb0, rb1, scale);
+        } else if (rem == 2) {
+            const block_q8_K* ap[2] = {(const block_q8_K*)acts[t], (const block_q8_K*)acts[t + 1]};
+            d2_::iq2_s_rows_mt_T<2>(nb, w0, row_bytes, ap, out + t, rb0, rb1, scale);
+        } else if (rem == 1) {
+            const block_q8_K* ap[1] = {(const block_q8_K*)acts[t]};
+            d2_::iq2_s_rows_mt_T<1>(nb, w0, row_bytes, ap, out + t, rb0, rb1, scale);
+        }
+    }
+}
+
+
+// ============================================================================================================================================
 // MXFP4 x Q8_0 : 17-byte blocks: e (E8M0 exponent), qs[16] (32 E2M1 nibbles -> kvalues_fp4)
 // Uses 256-bit nibble shuffle + single vpabsb shared across tokens, 256-entry E8M0 scale LUT (zero branch / zero Int->FP crossing),
 // preconverted fp16 activation scales per row tile in multi-token mode, and exact two-accumulator (even/odd block) summation plus scalar
@@ -2180,7 +2306,7 @@ const DotKernel kTable[] = {
     ENTRY(IQ1_M, Q8_K, iq1_m_q8_K),   // keep plain single-row kernel (iq1_m_q8_K_opt regresses 0.68x on Skylake-X AVX2; _mt_avx2 keeps +1.43x multi-row win)
     ENTRY_OPT(IQ2_XXS, Q8_K, iq2_xxs_q8_K),
     ENTRY_OPT(IQ2_XS, Q8_K, iq2_xs_q8_K),
-    ENTRY(IQ2_S, Q8_K, iq2_s_q8_K),
+    ENTRY_OPT(IQ2_S, Q8_K, iq2_s_q8_K),
     ENTRY_OPT(IQ3_XXS, Q8_K, iq3_xxs_q8_K),
     ENTRY_OPT(IQ3_S, Q8_K, iq3_s_q8_K),
     ENTRY_OPT(IQ4_XS, Q8_K, iq4_xs_q8_K),
@@ -2198,6 +2324,7 @@ const DotX4Kernel kX4Table[] = {
     // IQ1_M x4 omitted: per-call q4 prep regresses 0.78x on Skylake-X AVX2; multi-row callers use ENTRY_MT (+1.43x).
     ENTRY_X4(IQ2_XXS, Q8_K, iq2_xxs_q8_K),
     ENTRY_X4(IQ2_XS, Q8_K, iq2_xs_q8_K),
+    ENTRY_X4(IQ2_S, Q8_K, iq2_s_q8_K),
     ENTRY_X4(IQ3_XXS, Q8_K, iq3_xxs_q8_K),
     ENTRY_X4(IQ3_S, Q8_K, iq3_s_q8_K),
     ENTRY_X4(IQ4_XS, Q8_K, iq4_xs_q8_K),
@@ -2209,6 +2336,7 @@ const DotMtKernel kMtTable[] = {
     ENTRY_MT(IQ1_M, Q8_K, iq1_m_q8_K),
     ENTRY_MT(IQ2_XXS, Q8_K, iq2_xxs_q8_K),
     ENTRY_MT(IQ2_XS, Q8_K, iq2_xs_q8_K),
+    ENTRY_MT(IQ2_S, Q8_K, iq2_s_q8_K),
     ENTRY_MT(IQ3_S, Q8_K, iq3_s_q8_K),
 };
 

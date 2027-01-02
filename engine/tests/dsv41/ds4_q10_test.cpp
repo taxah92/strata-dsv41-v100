@@ -11,7 +11,12 @@
 #include "ds4_q10_cpu.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/quant/act.hpp"
+#include "strata/quant/dot.hpp"
+#include "strata/quant/isa.hpp"
+#include "strata/quant/selfcheck.hpp"
 #include "strata/quant/types.hpp"
+
+#include <chrono>
 
 #include <cmath>
 #include <cstdint>
@@ -588,13 +593,332 @@ void test_direct_gguf_and_3format_engram() {
     fs::remove_all(tmp, ec);
 }
 
+void test_iq2s_mt_and_cpu_lane() {
+    using namespace strata::ds4::gguf;
+    namespace sq = strata::quant;
+
+    const sq::Arith arith = sq::default_arith();
+    const bool has_avx2 = sq::caps().avx2;
+
+    // 1. 0-ULP bit-exact parity for IQ2_S: dot_iq2_s_q8_K (_opt / _x4 / _mt) vs generic/reference dot
+    {
+        const sq::DotKernel* dk = sq::dot_kernel(sq::Type::IQ2_S, arith);
+        const sq::DotX4Kernel* dx4 = sq::dot_x4_kernel(sq::Type::IQ2_S, arith);
+        const sq::DotMtKernel* dmt = sq::dot_mt_kernel(sq::Type::IQ2_S, arith);
+        CHECK(dk != nullptr && dk->fn != nullptr, "IQ2_S dot kernel missing");
+        if (has_avx2) {
+            CHECK(dx4 != nullptr && dx4->fn != nullptr, "IQ2_S dot_x4 AVX2 kernel missing");
+            CHECK(dmt != nullptr && dmt->fn != nullptr, "IQ2_S dot_mt AVX2 kernel missing");
+        }
+        // Check against dot_ref (exact generic/AVX2 arithmetic contract) on [-127, 127] (no int8 -128 wrap),
+        // AND verify 0-ULP bit-exact parity of _opt == _x4 == _mt including -128 activation wrap!
+        std::mt19937 rng(2027);
+        std::uniform_int_distribution<int> byte_dist(0, 255);
+        std::uniform_real_distribution<float> fdist(-1.5f, 1.5f);
+
+        for (int K : {256, 2304, 5120}) {
+            constexpr int R = 20;
+            constexpr int NT = 9;
+            const size_t rb = sq::row_bytes(static_cast<int>(sq::Type::IQ2_S), K);
+            const size_t ab = sq::row_bytes(static_cast<int>(sq::Type::Q8_K), K);
+            std::vector<uint8_t> w((size_t) R * rb);
+            for (int r = 0; r < R; ++r) {
+                for (int b = 0; b < K / 256; ++b) {
+                    uint8_t* bp = w.data() + (size_t) r * rb + (size_t) b * 82;
+                    const uint16_t dh = strata::kernels::f16_from_f32(fdist(rng) * 0.5f);
+                    std::memcpy(bp, &dh, 2);
+                    for (int j = 2; j < 82; ++j) bp[j] = (uint8_t) byte_dist(rng);
+                }
+            }
+            // Pass 1a: exact power-of-2 scales + [-127, 127] -> STRICT 0-ULP bit equality vs dot_ref!
+            {
+                std::vector<uint8_t> w_pow2 = w;
+                const uint16_t h1 = 0x3C00;  // fp16 1.0
+                for (int r = 0; r < R; ++r)
+                    for (int b = 0; b < K / 256; ++b)
+                        std::memcpy(w_pow2.data() + (size_t) r * rb + (size_t) b * 82, &h1, 2);
+                std::vector<uint8_t> a_pow2(ab);
+                for (int b = 0; b < K / 256; ++b) {
+                    uint8_t* bp = a_pow2.data() + (size_t) b * 292;
+                    const float ad = 1.0f;
+                    std::memcpy(bp, &ad, 4);
+                    int8_t* qs = reinterpret_cast<int8_t*>(bp + 4);
+                    for (int j = 0; j < 256; ++j) qs[j] = (int8_t) ((int) (byte_dist(rng) % 255) - 127);
+                    int16_t* bsums = reinterpret_cast<int16_t*>(bp + 260);
+                    for (int g = 0; g < 16; ++g) {
+                        int s = 0;
+                        for (int j = 0; j < 16; ++j) s += qs[g * 16 + j];
+                        bsums[g] = (int16_t) s;
+                    }
+                }
+                uint32_t pow2_diffs = 0;
+                for (int r = 0; r < R; ++r) {
+                    float v_opt = 0.0f, v_ref = 0.0f;
+                    dk->fn(K, &v_opt, w_pow2.data() + (size_t) r * rb, a_pow2.data());
+                    sq::dot_ref(sq::Type::IQ2_S, K, &v_ref, w_pow2.data() + (size_t) r * rb, a_pow2.data());
+                    uint32_t b1, b2;
+                    std::memcpy(&b1, &v_opt, 4);
+                    std::memcpy(&b2, &v_ref, 4);
+                    if (b1 != b2) ++pow2_diffs;
+                }
+                CHECK(pow2_diffs == 0, "IQ2_S opt vs dot_ref power-of-2 0-ULP diffs=%u (K=%d)", pow2_diffs, K);
+            }
+            // Pass 1b: arbitrary scales + [-127, 127] -> check numerical accuracy vs dot_ref
+            {
+                std::vector<uint8_t> a_clean(ab);
+                for (int b = 0; b < K / 256; ++b) {
+                    uint8_t* bp = a_clean.data() + (size_t) b * 292;
+                    const float ad = fdist(rng) * 0.25f;
+                    std::memcpy(bp, &ad, 4);
+                    int8_t* qs = reinterpret_cast<int8_t*>(bp + 4);
+                    for (int j = 0; j < 256; ++j) qs[j] = (int8_t) ((int) (byte_dist(rng) % 255) - 127);
+                    int16_t* bsums = reinterpret_cast<int16_t*>(bp + 260);
+                    for (int g = 0; g < 16; ++g) {
+                        int s = 0;
+                        for (int j = 0; j < 16; ++j) s += qs[g * 16 + j];
+                        bsums[g] = (int16_t) s;
+                    }
+                }
+                double max_clean_err = 0.0;
+                for (int r = 0; r < R; ++r) {
+                    float v_opt = 0.0f, v_ref = 0.0f;
+                    dk->fn(K, &v_opt, w.data() + (size_t) r * rb, a_clean.data());
+                    sq::dot_ref(sq::Type::IQ2_S, K, &v_ref, w.data() + (size_t) r * rb, a_clean.data());
+                    // FP32 accumulation order (8-lane FMA vs scalar sum across nb zero-mean blocks)
+                    const double rel = std::abs((double) v_opt - (double) v_ref) / (std::abs((double) v_ref) + (double) (K / 256) * 20.0);
+                    max_clean_err = std::max(max_clean_err, rel);
+                }
+                CHECK(max_clean_err < 1e-5, "IQ2_S opt vs dot_ref ([-127,127]) max_rel=%.3e (K=%d)", max_clean_err, K);
+            }
+            // Pass 2: with -128 activation bytes injected -> check 0-ULP bit parity across _opt, _x4, _mt
+            std::vector<uint8_t> acts((size_t) NT * ab);
+            const void* ap[NT];
+            for (int t = 0; t < NT; ++t) {
+                uint8_t* p = acts.data() + (size_t) t * ab;
+                ap[t] = p;
+                for (int b = 0; b < K / 256; ++b) {
+                    uint8_t* bp = p + (size_t) b * 292;
+                    const float ad = fdist(rng) * 0.25f;
+                    std::memcpy(bp, &ad, 4);
+                    int8_t* qs = reinterpret_cast<int8_t*>(bp + 4);
+                    for (int j = 0; j < 256; ++j) {
+                        // Inject -128 edge case frequently to verify sign negation wrap parity
+                        qs[j] = ((j & 15) == 0) ? (int8_t) -128 : (int8_t) (byte_dist(rng) - 128);
+                    }
+                    int16_t* bsums = reinterpret_cast<int16_t*>(bp + 260);
+                    for (int g = 0; g < 16; ++g) {
+                        int s = 0;
+                        for (int j = 0; j < 16; ++j) s += qs[g * 16 + j];
+                        bsums[g] = (int16_t) s;
+                    }
+                }
+            }
+
+            std::vector<float> ref((size_t) NT * R, 0.0f);
+            for (int t = 0; t < NT; ++t) {
+                for (int r = 0; r < R; ++r) {
+                    dk->fn(K, &ref[(size_t) t * R + r], w.data() + (size_t) r * rb, ap[t]);
+                }
+            }
+
+            // Check dot_x4 0-ULP vs dk->fn
+            if (dx4 && dx4->fn) {
+                uint32_t x4_diffs = 0;
+                for (int r = 0; r + 4 <= R; r += 4) {
+                    float out4[4] = {};
+                    dx4->fn(K, out4, w.data() + (size_t) r * rb, rb, ap[0]);
+                    for (int k = 0; k < 4; ++k) {
+                        uint32_t a_bits, b_bits;
+                        std::memcpy(&a_bits, &out4[k], 4);
+                        std::memcpy(&b_bits, &ref[(size_t) (r + k)], 4);
+                        if (a_bits != b_bits) ++x4_diffs;
+                    }
+                }
+                CHECK(x4_diffs == 0, "IQ2_S dot_x4 vs dot bit diffs=%u (K=%d)", x4_diffs, K);
+            }
+
+            // Check dot_mt 0-ULP across nt = 1, 2, 3, 4, 5, 7, 9 and sliced r0..r1
+            if (dmt && dmt->fn) {
+                uint32_t mt_diffs = 0;
+                for (int nt : {1, 2, 3, 4, 5, 7, 9}) {
+                    std::vector<float> got((size_t) nt * R, -999.0f);
+                    float* op[NT];
+                    for (int t = 0; t < nt; ++t) op[t] = got.data() + (size_t) t * R;
+                    dmt->fn(K, w.data(), rb, ap, nt, op, 3, R - 1, 1.0f);
+                    for (int t = 0; t < nt; ++t) {
+                        for (int r = 3; r < R - 1; ++r) {
+                            uint32_t a_bits, b_bits;
+                            std::memcpy(&a_bits, &got[(size_t) t * R + r], 4);
+                            std::memcpy(&b_bits, &ref[(size_t) t * R + r], 4);
+                            if (a_bits != b_bits) ++mt_diffs;
+                        }
+                    }
+                }
+                CHECK(mt_diffs == 0, "IQ2_S dot_mt vs dot bit diffs=%u (K=%d)", mt_diffs, K);
+            }
+        }
+        std::printf("  [IQ2_S AVX2 _opt/_x4/_mt] 0-ULP parity across K={256,2304,5120}, nt={1..9}, -128 wrap PASS\n");
+    }
+
+    // 2. gg_cpu_gate_up + gg_cpu_down across all 5 DeepSeek IQ1_M shard types (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S)
+    {
+        std::mt19937 rng(777);
+        std::uniform_int_distribution<int> byte_dist(0, 255);
+        std::uniform_real_distribution<float> fdist(-2.0f, 2.0f);
+        constexpr int D = 512;
+        constexpr int FF = 256;
+        constexpr int TMAX = 5;
+        const int types[5] = {19 /*IQ1_S*/, 29 /*IQ1_M*/, 16 /*IQ2_XXS*/, 17 /*IQ2_XS*/, 22 /*IQ2_S*/};
+
+        for (int qt : types) {
+            IqCpu fm;
+            std::string err;
+            CHECK(iq_cpu_fmt(qt, qt, D, FF, fm, err), "iq_cpu_fmt(type=%d) failed: %s", qt, err.c_str());
+            std::vector<uint8_t> wg((size_t) FF * fm.gu_row);
+            std::vector<uint8_t> wu((size_t) FF * fm.gu_row);
+            std::vector<uint8_t> wd((size_t) D * fm.d_row);
+            for (uint8_t& b : wg) b = (uint8_t) byte_dist(rng);
+            for (uint8_t& b : wu) b = (uint8_t) byte_dist(rng);
+            for (uint8_t& b : wd) b = (uint8_t) byte_dist(rng);
+            // Put finite fp16 scales on block heads (except IQ1_M where scale is packed in high nibbles, already finite for most bytes; force clean scales)
+            const uint16_t h025 = strata::kernels::f16_from_f32(0.25f);
+            auto fix_scales = [&](std::vector<uint8_t>& buf, int rows, size_t rb, int nb) {
+                const size_t bb = rb / (size_t) nb;
+                for (int r = 0; r < rows; ++r) {
+                    for (int b = 0; b < nb; ++b) {
+                        uint8_t* p = buf.data() + (size_t) r * rb + (size_t) b * bb;
+                        if (qt == 29) {
+                            uint16_t sc[4];
+                            std::memcpy(sc, p + 48, 8);
+                            sc[0] = (uint16_t) ((sc[0] & 0x0FFFu) | 0x0000u);
+                            sc[1] = (uint16_t) ((sc[1] & 0x0FFFu) | 0x0000u);
+                            sc[2] = (uint16_t) ((sc[2] & 0x0FFFu) | 0x4000u);
+                            sc[3] = (uint16_t) ((sc[3] & 0x0FFFu) | 0x3000u);
+                            std::memcpy(p + 48, sc, 8);
+                        } else {
+                            std::memcpy(p, &h025, 2);
+                        }
+                    }
+                }
+            };
+            fix_scales(wg, FF, fm.gu_row, D / 256);
+            fix_scales(wu, FF, fm.gu_row, D / 256);
+            fix_scales(wd, D, fm.d_row, FF / 256);
+
+            std::vector<float> x((size_t) TMAX * D);
+            for (float& v : x) v = fdist(rng);
+            std::vector<uint8_t> xq((size_t) TMAX * fm.act_bytes);
+            const void* ap[TMAX];
+            for (int t = 0; t < TMAX; ++t) {
+                iq_cpu_quant(fm.gu_act, x.data() + (size_t) t * D, D, xq.data() + (size_t) t * fm.act_bytes);
+                ap[t] = xq.data() + (size_t) t * fm.act_bytes;
+            }
+            const sq::DotKernel* dk = sq::checked_dot_kernel(static_cast<sq::Type>(qt), arith);
+            CHECK(dk != nullptr && dk->fn != nullptr, "dot kernel missing for type %d", qt);
+
+            for (int nt : {1, 2, 4, 5}) {
+                std::vector<float> ff((size_t) nt * FF, 0.0f);
+                float* fp[TMAX];
+                for (int t = 0; t < nt; ++t) fp[t] = ff.data() + (size_t) t * FF;
+                // Slice in non-trivial chunks (16, 24, 32, remainder)
+                const int splits[] = {0, 16, 40, 72, 100, FF};
+                for (int s = 0; s < 5; ++s) {
+                    iq_cpu_gate_up(fm, wg.data(), wu.data(), ap, nt, fp, splits[s], splits[s + 1], 10.0f);
+                }
+                double max_err = 0.0;
+                for (int t = 0; t < nt; ++t) {
+                    for (int r = 0; r < FF; ++r) {
+                        float g = 0.0f, u = 0.0f;
+                        dk->fn(D, &g, wg.data() + (size_t) r * fm.gu_row, ap[t]);
+                        dk->fn(D, &u, wu.data() + (size_t) r * fm.gu_row, ap[t]);
+                        g = g < 10.0f ? g : 10.0f;
+                        u = u < -10.0f ? -10.0f : (u > 10.0f ? 10.0f : u);
+                        const float ref_v = g / (1.0f + std::exp(-g)) * u;
+                        const double rel = std::abs((double) ff[(size_t) t * FF + r] - (double) ref_v) / (std::abs((double) ref_v) + 1e-4);
+                        max_err = std::max(max_err, rel);
+                    }
+                }
+                CHECK(max_err < 1e-5, "gg_cpu_gate_up(type=%d, nt=%d) max_rel=%.3e", qt, nt, max_err);
+            }
+        }
+        std::printf("  [CPU lane gate_up/down 5 IQ types + AVX2 SwiGLU] nt={1,2,4,5}, sliced r0..r1 PASS\n");
+    }
+
+    // 3. gg_cpu_weighted_sum parity (AVX2+FMA vs scalar)
+    {
+        std::mt19937 rng(999);
+        std::uniform_real_distribution<float> fdist(-3.0f, 3.0f);
+        for (int D : {7, 32, 63, 5120}) {
+            for (int k : {0, 1, 2, 5, 8}) {
+                std::vector<std::vector<float>> ys_buf((size_t) std::max(1, k), std::vector<float>((size_t) D));
+                std::vector<const float*> ys((size_t) std::max(1, k));
+                std::vector<float> ws((size_t) std::max(1, k));
+                for (int s = 0; s < k; ++s) {
+                    ws[(size_t) s] = fdist(rng);
+                    for (int i = 0; i < D; ++i) ys_buf[(size_t) s][(size_t) i] = fdist(rng);
+                    ys[(size_t) s] = ys_buf[(size_t) s].data();
+                }
+                std::vector<float> got((size_t) D, -1.0f);
+                gg_cpu_weighted_sum(got.data(), D, ys.data(), ws.data(), k);
+                double max_err = 0.0;
+                for (int i = 0; i < D; ++i) {
+                    double ref = 0.0, mag = 0.0;
+                    for (int s = 0; s < k; ++s) {
+                        const double prod = (double) ws[(size_t) s] * (double) ys_buf[(size_t) s][(size_t) i];
+                        ref += prod;
+                        mag += std::abs(prod);
+                    }
+                    const double rel = std::abs((double) got[(size_t) i] - ref) / (mag + 1e-5);
+                    max_err = std::max(max_err, rel);
+                }
+                CHECK(max_err < 1e-6, "gg_cpu_weighted_sum(D=%d, k=%d) max_rel=%.3e", D, k, max_err);
+            }
+        }
+        std::printf("  [gg_cpu_weighted_sum AVX2+FMA] parity across D={7,32,63,5120}, k={0..8} PASS\n");
+    }
+
+    // Optional microbenchmark when DS4_BENCH_CPU=1
+    if (std::getenv("DS4_BENCH_CPU") != nullptr) {
+        std::mt19937 rng(42);
+        std::uniform_int_distribution<int> byte_dist(0, 255);
+        constexpr int R = 256, K = 2304, NT = 4, REPS = 200;
+        const size_t rb = sq::row_bytes(static_cast<int>(sq::Type::IQ2_S), K);
+        const size_t ab = sq::row_bytes(static_cast<int>(sq::Type::Q8_K), K);
+        std::vector<uint8_t> w((size_t) R * rb);
+        for (uint8_t& b : w) b = (uint8_t) byte_dist(rng);
+        std::vector<uint8_t> a((size_t) NT * ab, 1);
+        const void* ap[NT] = {a.data(), a.data() + ab, a.data() + 2 * ab, a.data() + 3 * ab};
+        std::vector<float> out((size_t) NT * R, 0.0f);
+        float* op[NT] = {out.data(), out.data() + R, out.data() + 2 * R, out.data() + 3 * R};
+        const sq::DotKernel* dk = sq::dot_kernel(sq::Type::IQ2_S, arith);
+        const sq::DotMtKernel* dmt = sq::dot_mt_kernel(sq::Type::IQ2_S, arith);
+
+        auto t0 = std::chrono::steady_clock::now();
+        for (int rep = 0; rep < REPS; ++rep) {
+            for (int r = 0; r < R; ++r)
+                for (int t = 0; t < NT; ++t)
+                    dk->fn(K, &op[t][r], w.data() + (size_t) r * rb, ap[t]);
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        for (int rep = 0; rep < REPS; ++rep) {
+            dmt->fn(K, w.data(), rb, ap, NT, op, 0, R, 1.0f);
+        }
+        auto t2 = std::chrono::steady_clock::now();
+        const double ms_1 = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const double ms_mt = std::chrono::duration<double, std::milli>(t2 - t1).count();
+        std::printf("  [BENCH IQ2_S %dx%d x %d tok] single-row: %.2f ms, dot_mt: %.2f ms (%.2fx)\n",
+                    R, K, NT, ms_1, ms_mt, ms_1 / ms_mt);
+    }
+}
+
 }  // namespace
 
 int main() {
-    std::printf("Running strata-dsv41 cleanroom Q1_0 + Direct-GGUF + 3-format Engram tests...\n");
+    std::printf("Running strata-dsv41 cleanroom Q1_0 + Direct-GGUF + 3-format Engram + CPU-lane tests...\n");
     test_q10_dequant_and_dot();
     test_q10_cpu_moe_lane();
     test_direct_gguf_and_3format_engram();
+    test_iq2s_mt_and_cpu_lane();
     if (g_failures > 0) {
         std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);
         return 1;

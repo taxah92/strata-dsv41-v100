@@ -59,6 +59,9 @@ void gg_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
 /// DS4_GG_IQ256=0 never, =1 always), 0 ggml-cpu, 1 always (benches), 2 the default rule.
 void gg_cpu_set_iq256(int mode);
 void gg_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1);
+/// Fused weighted accumulation: out[i] = sum_{s=0..k-1} ws[s] * ys[s][i] for i in [0, n).
+/// Uses AVX2+FMA when available at runtime, scalar fallback otherwise.
+void gg_cpu_weighted_sum(float* out, int n, const float* const* ys, const float* ws, int k);
 
 /// The CPU lane's MXFP4 rows in the device's arithmetic (ds4_gguf.cu's mx_dot): the activations rounded to int8 per 32
 /// values as the device rounds them (q8_round's q and scale), each block's products summed exactly in integers, then
