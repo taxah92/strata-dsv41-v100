@@ -3392,8 +3392,14 @@ int resident_ctas() {   // (a static a kernel: the occupancy differs by the code
 // they share all the blocks, and a block loads its codebook once.  HIP: a block an item (the full grid).
 template <int T>
 inline int items_grid(int items, int resident) { return std::max(1, std::min(items, resident)); }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+#include "ds4_moe_v70.cuh"     // Volta sm_70 optimized MoE decode kernels (step 3.1 of docs/PLAN-VOLTA.md)
+#endif
 template <int T, int NE>
 void launch_gu(const Args& a, int groups, cudaStream_t s) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if (moev70::try_launch_gu_v70<T, NE>(a, groups, s)) return;
+#endif
     const int tiles = a.n_ff / (kWarps * kGuRW);
     if constexpr (T == kIQ1_S || T == kIQ1_M) {
         if (iq1s_v70_mode() != 0) {
@@ -3408,6 +3414,9 @@ void launch_gu(const Args& a, int groups, cudaStream_t s) {
 }
 template <int T, int NE>
 void launch_dn(const Args& a, int groups, cudaStream_t s) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    if (moev70::try_launch_dn_v70<T, NE>(a, groups, s)) return;
+#endif
     const int tiles = a.n_embd / (kWarps * kDnRW);
     if constexpr (T == kIQ1_S || T == kIQ1_M) {
         if (iq1s_v70_mode() != 0) {
@@ -4703,6 +4712,20 @@ int q5k_v70_mode() {
 void q5k_v70_force(int mode) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
     q5kv70::g_q5k_v70_forced.store(mode, std::memory_order_relaxed);
+#else
+    (void) mode;
+#endif
+}
+int moe_v70_mode() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    return moev70::moe_v70_mode();
+#else
+    return 0;
+#endif
+}
+void moe_v70_force(int mode) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    moev70::g_moe_v70_force.store(mode, std::memory_order_relaxed);
 #else
     (void) mode;
 #endif

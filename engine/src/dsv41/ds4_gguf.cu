@@ -1138,6 +1138,61 @@ __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
     a.out[(size_t) t * a.out_stride + r] = __fadd_rn(m, sh);
 }
 
+// Volta-optimized vectorized float4 combine (Step 3.1):
+//   - Stages plan_ptr, plan_w, and cpu_flag[t] once per CTA in shared memory (eliminates 960+ uncached PCIe reads/layer).
+//   - Uses 128-bit float4 loads/stores for part, cpu_part (PCIe), sh_out, out (4x fewer transactions).
+//   - Strictly IEEE-754 bitwise identical to mx_combine_kernel (__fmaf_rn + __fadd_rn in exact same order).
+__global__ void __launch_bounds__(128) mx_combine_v70_kernel(const CombArgs a) {
+    __shared__ int s_active[8];
+    __shared__ float s_w[8];
+    __shared__ int s_cpu;
+    const int t = blockIdx.y;
+    const int base = t * 8;
+    if ((int) threadIdx.x < a.k) {
+        const int e = base + (int) threadIdx.x;
+        s_active[threadIdx.x] = a.plan_ptr[e] != 0ull ? 1 : 0;
+        s_w[threadIdx.x] = a.plan_w[e];
+    }
+    if (threadIdx.x == 0) s_cpu = (a.cpu_flag != nullptr && a.cpu_flag[t]) ? 1 : 0;
+    __syncthreads();
+
+    const int r4 = blockIdx.x * 128 + (int) threadIdx.x;
+    const int n4 = a.n_embd >> 2;
+    if (r4 >= n4) return;
+
+    float m0 = 0.0f, m1 = 0.0f, m2 = 0.0f, m3 = 0.0f;
+    for (int i = 0; i < a.k; ++i) {
+        const float w = s_w[i];
+        if (s_active[i]) {
+            const float4 p = ((const float4*) (a.part + (size_t) (base + i) * a.n_embd))[r4];
+            m0 = __fmaf_rn(w, p.x, m0);
+            m1 = __fmaf_rn(w, p.y, m1);
+            m2 = __fmaf_rn(w, p.z, m2);
+            m3 = __fmaf_rn(w, p.w, m3);
+        } else {
+            m0 = __fmaf_rn(w, 0.0f, m0);
+            m1 = __fmaf_rn(w, 0.0f, m1);
+            m2 = __fmaf_rn(w, 0.0f, m2);
+            m3 = __fmaf_rn(w, 0.0f, m3);
+        }
+    }
+    if (s_cpu) {
+        const float4 cp = ((const float4*) (a.cpu_part + (size_t) t * a.cpu_stride))[r4];
+        m0 = __fadd_rn(m0, cp.x);
+        m1 = __fadd_rn(m1, cp.y);
+        m2 = __fadd_rn(m2, cp.z);
+        m3 = __fadd_rn(m3, cp.w);
+    }
+    float4 outv;
+    if (a.sh_out != nullptr) {
+        const float4 sh = ((const float4*) (a.sh_out + (size_t) t * a.n_embd))[r4];
+        outv = make_float4(__fadd_rn(m0, sh.x), __fadd_rn(m1, sh.y), __fadd_rn(m2, sh.z), __fadd_rn(m3, sh.w));
+    } else {
+        outv = make_float4(__fadd_rn(m0, 0.0f), __fadd_rn(m1, 0.0f), __fadd_rn(m2, 0.0f), __fadd_rn(m3, 0.0f));
+    }
+    ((float4*) (a.out + (size_t) t * a.out_stride))[r4] = outv;
+}
+
 __global__ void mx_wait_kernel(const unsigned* p, unsigned v) {
     if (threadIdx.x != 0) return;
     while (*(volatile const unsigned*) p != v) {
@@ -1146,6 +1201,30 @@ __global__ void mx_wait_kernel(const unsigned* p, unsigned v) {
 #endif
     }
     __threadfence_system();
+}
+
+// Wait on host response seq, then coalesce-copy cpu_flag[0..T-1] from pinned host memory into device scratch once
+// (1 single 32-byte PCIe read total instead of 960+ uncached reads inside mx_combine_kernel).
+__global__ void mx_wait_flag_kernel(const unsigned* p, unsigned v, const int* cpu_flag_host, int* cpu_flag_dev, int T) {
+    if (threadIdx.x == 0) {
+        while (*(volatile const unsigned*) p != v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            __nanosleep(200);
+#endif
+        }
+        __threadfence_system();
+    }
+    __syncwarp();
+    if (cpu_flag_host != nullptr && cpu_flag_dev != nullptr && (int) threadIdx.x < T) {
+        cpu_flag_dev[threadIdx.x] = cpu_flag_host[threadIdx.x];
+    }
+}
+
+inline bool moe_combine_v70_ok(const CombArgs& c) {
+    if (iq::moe_v70_mode() == 0) return false;
+    if ((c.n_embd & 3) != 0 || (c.cpu_stride & 3) != 0 || (c.out_stride & 3) != 0) return false;
+    const uintptr_t bits = (uintptr_t) c.part | (uintptr_t) c.out | (uintptr_t) c.sh_out | (uintptr_t) c.cpu_part;
+    return (bits & 15u) == 0u;
 }
 
 // ---------------------------------------------------------------- the prompt path's expert sets
@@ -1536,6 +1615,7 @@ struct Scratch {
     float* part = nullptr;   // [8][kMaxEmbd]: a token's experts' down outputs
     int8_t *xq = nullptr, *hq = nullptr, *mq = nullptr;   // int8 rows: x [kMaxEnt], h [kMaxEnt * 8], the GEMVs'
     float *xd = nullptr, *hd = nullptr, *md = nullptr;     // [kMaxMvJobs * kMaxMvCols] inputs; their scales
+    int* cpu_flag_dev = nullptr;   // [kMaxEnt]: device-cached copy of host cpu_flag[0..T-1]
 };
 std::mutex g_mu;
 std::unordered_map<cudaStream_t, Scratch> g_scratch;
@@ -1550,7 +1630,8 @@ Scratch* scratch(cudaStream_t s) {
     if (cudaMalloc(&sc.part, (size_t) 8 * kMaxEmbd * sizeof(float)) != cudaSuccess ||
         cudaMalloc(&sc.xq, nx) != cudaSuccess || cudaMalloc(&sc.xd, nx / 32 * 4) != cudaSuccess ||
         cudaMalloc(&sc.hq, nh) != cudaSuccess || cudaMalloc(&sc.hd, nh / 32 * 4) != cudaSuccess ||
-        cudaMalloc(&sc.mq, nm) != cudaSuccess || cudaMalloc(&sc.md, nm / 32 * 4) != cudaSuccess) {
+        cudaMalloc(&sc.mq, nm) != cudaSuccess || cudaMalloc(&sc.md, nm / 32 * 4) != cudaSuccess ||
+        cudaMalloc(&sc.cpu_flag_dev, (size_t) kMaxEnt * sizeof(int)) != cudaSuccess) {
         fail("scratch: cudaMalloc failed");
         return nullptr;
     }
@@ -2032,7 +2113,10 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     if (!::strata::dsv41::metal_host::mx_combine(c.plan_ptr, c.plan_w, c.part, c.cpu_part, c.cpu_stride,
                                                  c.cpu_flag, c.sh_out, c.out, c.out_stride, 1, c.k, c.n_embd))
 #endif
-    strata_ds4_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), 1), 128, 0, s, c);
+    if (moe_combine_v70_ok(c))
+        strata_ds4_launch(mx_combine_v70_kernel, dim3((unsigned) (((a.n_embd >> 2) + 127) / 128), 1), 128, 0, s, c);
+    else
+        strata_ds4_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), 1), 128, 0, s, c);
     check("moe_down");
 }
 
@@ -2101,9 +2185,21 @@ bool win_experts_compute(const x3::WinArgs& a, cudaStream_t s, bool quant_x) {
 
 void win_experts_finish(const x3::WinArgs& a, cudaStream_t s) {
     if (a.T < 1 || a.out == nullptr) return;
+    const int* combine_cpu_flag = a.cpu_flag;
 #if !defined(STRATA_METAL)
     // (this port's dispatches are synchronous and nothing is published to wait for: ds4_kernels.cu's wait_seq)
-    if (a.wait_ptr != nullptr) strata_ds4_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);
+    if (a.wait_ptr != nullptr) {
+        if (iq::moe_v70_mode() != 0 && a.cpu_flag != nullptr && a.T <= kMaxEnt) {
+            if (Scratch* sc = scratch(s); sc != nullptr && sc->cpu_flag_dev != nullptr) {
+                strata_ds4_launch(mx_wait_flag_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val, a.cpu_flag, sc->cpu_flag_dev, a.T);
+                combine_cpu_flag = sc->cpu_flag_dev;
+            } else {
+                strata_ds4_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);
+            }
+        } else {
+            strata_ds4_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);
+        }
+    }
 #endif
     CombArgs c{};
     c.plan_ptr = a.plan_ptr;
@@ -2111,7 +2207,7 @@ void win_experts_finish(const x3::WinArgs& a, cudaStream_t s) {
     c.part = a.part;
     c.cpu_part = a.cpu_part;
     c.cpu_stride = a.cpu_stride != 0 ? a.cpu_stride : (size_t) a.n_embd;
-    c.cpu_flag = a.cpu_flag;
+    c.cpu_flag = combine_cpu_flag;
     c.sh_out = a.sh_out;
     c.out = a.out;
     c.out_stride = a.out_stride;
@@ -2122,7 +2218,10 @@ void win_experts_finish(const x3::WinArgs& a, cudaStream_t s) {
     if (!::strata::dsv41::metal_host::mx_combine(c.plan_ptr, c.plan_w, c.part, c.cpu_part, c.cpu_stride,
                                                  c.cpu_flag, c.sh_out, c.out, c.out_stride, a.T, c.k, c.n_embd))
 #endif
-    strata_ds4_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), (unsigned) a.T), 128, 0, s, c);
+    if (moe_combine_v70_ok(c))
+        strata_ds4_launch(mx_combine_v70_kernel, dim3((unsigned) (((a.n_embd >> 2) + 127) / 128), (unsigned) a.T), 128, 0, s, c);
+    else
+        strata_ds4_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), (unsigned) a.T), 128, 0, s, c);
     check("win_experts_finish");
 }
 

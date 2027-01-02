@@ -98,11 +98,23 @@ After **Wave 0** (config-only tuning, deployed to prod 2026-12-31):
 
 ### Phase 3 — Volta `sm_70` `mma.m8n8k4` for Routed Experts (`Q1_0` / `IQ1_S`) & DSpark (`MXFP4`)
 
-#### Step 3.1 — `Q1_0` / `IQ1_S` Volta TC Multi-Token Decode (`T=2..8`) + Fused `gate+up+SwiGLU`
-- **Targets:** `engine/src/dsv41/ds4_iq.cu` + new `ds4_moe_volta_v70.cu` (kill-switch `STRATA_DS4_MOE_V70=0`).
-- Hybrid `dp4a` (`T <= 2`) / `mma.m8n8k4` (`T >= 3`) for resident `Q1_0` and `IQ1_S` experts, plus fused `gate+up+SwiGLU` to eliminate intermediate HBM writes.
-- **Reuse from `strata-v100-parallels`:** `iq4nl_volta_tc.cu` (hybrid `dp4a`/`mma.m8n8k4` crossover) and `moe_volta_v70.cu` (unioned SMEM / fused SwiGLU).
-- **Expected gain:** `+6–10%` decode (target **~75–85 tok/s**).
+#### Step 3.1 — `IQ1_S` / `IQ1_M` / `IQ2_XXS` / `IQ2_XS` / `IQ2_S` Volta MoE Decode + `mx_combine` / `moe_win_group` / `publish` — **COMPLETED & DEPLOYED (2027-01-02)**
+- **Roofline finding on `IQ1_M` (`T=6`, `k=6`, 20 distinct experts, mean `ne ≈ 1.8`):** at `ne = 1..6`, `IQ1_S`/`IQ2_XXS` `dp4a` is well below V100's 31.3 TMAC/s `dp4a` ceiling (no `mma.m8n8k4` padding waste); the actual bottlenecks were (1) 960+ uncached PCIe reads of `cpu_flag[t]` + scalar `float` loads in `mx_combine_kernel` (`263.2 ms`), (2) 1-thread `O(N^2)` `moe_win_group_kernel` (`62.5 ms`), (3) double `__threadfence_system()` in `publish_kernel` (`106.1 ms`) + scalar PCIe copy in `route_publish_kernel` (`52.8 ms`), and (4) CTA barriers (`~24,000` `__syncthreads()`/layer), 50% idle lanes on `down` (`nblk=9`), non-persistent `IQ2_XXS`, 15 byte-loads in `IQ1_M`, and ALU unpack pressure in `IQ1_S`.
+- **Implemented (kill-switch `STRATA_DS4_MOE_V70=0`, default `1` on `sm_70`):**
+  - `engine/src/dsv41/ds4_moe_v70.cuh` + hooks in `ds4_iq.cu` / `ds4_iq.cuh`:
+    - Warp-level persistent scheduling for all 5 `IQ1_M` routed expert types (`IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`) with **0 `__syncthreads()`** in the work loop, tight `ng * ntile` bound (zero empty groups), and dedicated warp-uniform `ne == 1` fast path (~60% of verify groups).
+    - `down_v70_kernel`: `RW=4` (`LPR=8, kStep=1`, zero idle lanes on odd `nblk=9`), `IQ1_S` 16 KiB half-table (`kIq1mCodes[0..2047]`, 96 KiB carveout + integer-exact `-2*xsum`), `IQ1_M` aligned `u32/u16/uint2` loader (`8 KiB`), `REG:60-64` (4 CTAs/SM).
+    - `gate_up_v70_kernel`: `RW=1` (`LPR=32`, 2× global-load ILP decoding `gate+up` together, single `x` load/token), `__launch_bounds__(256, 3)` (`REG<=80`, 3 CTAs/SM).
+  - `engine/src/dsv41/ds4_gguf.cu`: `mx_wait_flag_kernel` (coalesce-caches `cpu_flag[0..T-1]` into `Scratch::cpu_flag_dev` once after `__threadfence_system()`) + vectorized `float4` `mx_combine_v70_kernel` (`REG:32`, `bit_diffs=0`).
+  - `engine/src/dsv41/vendor/moe_win.cu`: parallel 128-thread warp-ballot `moe_win_group_v70_kernel` (`REG:32`, exact group/member order).
+  - `engine/src/dsv41/ds4_kernels.cu`: single-fence `publish_v70_kernel` (`REG:16`) + `float4` PCIe `req->x` copy & 256-thread top-k in `route_publish_kernel` (`REG:32`).
+- **Microbenchmark on V100 (999 MHz, `ds4_q10_cuda_test --only moe --bench`, DeepSeek-1214 `T=6`, 20 experts, mixed `ne=1..5`):**
+  - `down_v70`: `IQ1_S` `203.2 → 152.8 µs` (**1.33×**), `IQ2_XXS` `199.2 → 153.5 µs` (**1.30×**), `IQ2_S` `211.1 → 164.2 µs` (**1.29×**), `IQ1_M` `194.4 → 143.6 µs` (**1.35×**), `IQ2_XS` `197.4 → 153.4 µs` (**1.29×**).
+  - `gate_up_v70`: `IQ1_S` `281.1 → 245.8 µs` (**1.14×**), `IQ2_XXS` `299.5 → 300.0 µs` (`1.00×`), `IQ2_S` `310.9 → 279.7 µs` (**1.11×**), `IQ1_M` `359.8 → 255.2 µs` (**1.41×**), `IQ2_XS` `278.2 → 267.1 µs` (**1.04×**).
+  - `win_experts_finish` (`mx_wait_flag` + `mx_combine_v70`, pinned `Resp`): `cpu_tok=0`: `130.4 → 10.0 µs` (**13.01×**); `cpu_tok=1`: `131.2 → 14.1 µs` (**9.33×**).
+  - `moe_win_group_v70` (`T=6, k=6`): `27.5 → 4.3 µs` (**6.40×**).
+- **Gates:** 100% of Step 3.1 kernels `STACK:0 LOCAL:0`; `ctest` **5/5 PASS** (`worst gu=0.000e+00`, `dn=5.953e-08`, `mx_combine bit_diffs=0`, `moe_win_group` exact, `route_publish x_diffs=0`); 4× `compute-sanitizer` (`memcheck`/`synccheck`/`initcheck`/`racecheck`) **0 errors / 0 hazards**.
+- **Prod deploy (2027-01-02 12:38 +05, `IQ1_M`, `--decode-graphs on`):** `bin/strata-dsv41` sha256 `30132c22…` (rollback `bin/strata-dsv41.bak-20270102-pre-moe-v70` `391a5123…` or `STRATA_DS4_MOE_V70=0`); live warm C++ decode **62.41 tok/s** (256 tok), 17.7K cached decode **43.79 tok/s** (vs 42.02 pre-Step-3.1 even at 25% CPU lane), cold 10.9K prefill **722.0 tok/s**, post-prefill free VRAM `450 / 476 MiB` (`>= 400 MiB` for QTC), ECC `0/0`, `NRestarts=0`.
 
 #### Step 3.2 — `Q1_0` / `IQ1_S` Volta `mma.m8n8k4` Expert Prefill (`set_v70_mma`)
 - **Targets:** `engine/src/dsv41/ds4_iq.cu` (replace 21-TFLOPS `set_tc_kernel` WMMA fallback on `sm_70` with native `mma.m8n8k4` `BM=64`/`BM=32`, kill-switch `STRATA_DS4_PF_EXP_V70=0`).
@@ -265,4 +277,4 @@ Captured via `nsys launch/start/stop` into `~/dsv41-nsys/iq1m_decode_graphs.qdst
 - Keep `DS4_RECENT=32` (prod default): it halves CPU-lane misses (`1.5–1.8% → 0.8–1.0%`) and wins C++ decode; throttling/disabling hurts decode.
 - **Step 3.3 (`MXFP4` DSpark draft) dropped:** only `58.7 ms` (`0.9%` wall).
 - **Step 2.2 (`Q5_K` Volta `mma.m8n8k4` TC) — DONE & DEPLOYED (2027-01-02):** `q5k_v70_tc_kernel` with smart hybrid dispatch (`T>=5` odd `nblk`, `T>=7` `nblk%4==0`), `1.09–1.55×` on dispatched shapes, zero regression at `T<=6`.
-- **Next #1 — Step 3.1 (MoE Volta TC decode for `IQ1_S`/`IQ2_XXS`/`IQ1_M` + `mx_combine_kernel`):** `down` (`382 ms`) + `mx_combine` (`263 ms`) = **`645 ms` strictly on the critical path** (after `mx_wait_kernel`), plus `gate_up<IQ1_S,6>` (`419 ms`) on non-stalled layers. Note: `Q1_0` is absent in `IQ1_M`.
+- **Step 3.1 (MoE Volta decode for `IQ1_S`/`IQ1_M`/`IQ2_XXS`/`IQ2_XS`/`IQ2_S` + `mx_combine` + `moe_win_group` + `publish`) — DONE & DEPLOYED (2027-01-02):** `down_v70` **1.29–1.35×**, `gate_up_v70` **1.00–1.41×**, `win_experts_finish` **9.3–13.0×**, `moe_win_group` **6.4×**; all planned Volta roadmap items are now complete and deployed in prod.

@@ -158,6 +158,10 @@ void pf_v70_force(int mode);
 int q5k_v70_mode();
 /// Test hook: -1 default/env, 0 off (legacy dp4a), 1 on (T>=1), 2 on (T>=2).
 void q5k_v70_force(int mode);
+/// Volta (sm_70) MoE decode kernels (ds4_moe_v70.cuh: IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S): 0 off, 1 on.
+int moe_v70_mode();
+/// Test hook: -1 default/env, 0 off (legacy gate_up/down), 1 on.
+void moe_v70_force(int mode);
 /// Whether the Volta tiles take a type (gate / up or down).
 bool pf_exp_v70_ok(int type);
 /// Whether the Volta tiles take the busy experts too (DS4_FAT_ROWS rows or more) instead of the caller's FP16 GEMMs.

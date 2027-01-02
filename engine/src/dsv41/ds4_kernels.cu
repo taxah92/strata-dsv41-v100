@@ -2109,8 +2109,18 @@ __global__ void __launch_bounds__(512) route_publish_kernel(const float* __restr
     // the token's FFN input to the host only where the CPU lane reads it (a pick of its on the CPU lane): each row
     // 20 KB over PCIe, where most windows have none
     __syncthreads();
-    if (req != nullptr && on_cpu)
-        for (int i = threadIdx.x; i < dim; i += blockDim.x) req->x[t][i] = x[(size_t) t * dim + i];
+    if (req != nullptr && on_cpu) {
+        const float* src = x + (size_t) t * dim;
+        float* dst = req->x[t];
+        if ((dim & 3) == 0 && ((((uintptr_t) src | (uintptr_t) dst) & 15u) == 0u)) {
+            const int n4 = dim >> 2;
+            const float4* src4 = (const float4*) src;
+            float4* dst4 = (float4*) dst;
+            for (int i = threadIdx.x; i < n4; i += blockDim.x) dst4[i] = src4[i];
+        } else {
+            for (int i = threadIdx.x; i < dim; i += blockDim.x) dst[i] = src[i];
+        }
+    }
 }
 
 // a later layer's m likely picks (route_kernel's choice from its logits) into req->ahead[t][off ..)
@@ -2155,6 +2165,16 @@ __global__ void __launch_bounds__(512) route_ahead_kernel(const float* __restric
 
 __global__ void publish_kernel(Req* req, int T, unsigned seq, int na0, int na1) {
     __threadfence_system();
+    req->na[0] = na0;
+    req->na[1] = na1;
+    req->T = T;
+    __threadfence_system();
+    *(volatile unsigned*) &req->seq = seq;
+}
+
+// Single-fence publish (Step 3.1): prior route_publish_kernel / route_ahead_kernel have already completed on this stream,
+// so writing na/T then one __threadfence_system() before seq guarantees full host visibility of ids/w/x/ahead/na/T.
+__global__ void publish_v70_kernel(Req* req, int T, unsigned seq, int na0, int na1) {
     req->na[0] = na0;
     req->na[1] = na1;
     req->T = T;
@@ -2674,6 +2694,20 @@ attnsplit::AttnSplitScratch split_scratch(cudaStream_t s, int heads) {
 }
 }  // namespace
 
+static bool moe_publish_v70_enabled() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("STRATA_DS4_MOE_V70")) return std::atoi(e) != 0;
+        int dev = 0, maj = 0, min = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            return maj == 7 && min == 0;
+        }
+        return false;
+    }();
+    return on;
+}
+
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl,
@@ -2687,9 +2721,14 @@ void route_publish(const float* logits, const float* bias, int n, int k, int T, 
         return;
     }
 #endif
-    strata_ds4_launch(route_publish_kernel, T, 512, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
+    const bool v70 = moe_publish_v70_enabled();
+    const int threads = (v70 && n <= 512) ? 256 : 512;
+    strata_ds4_launch(route_publish_kernel, T, threads, 0, s, logits, bias, n, k, route_scale, vram, x, dim, idx, w, plan_ptr, req,
                                            vl != 0 ? bias_vl : nullptr, vl);
-    if (req != nullptr) strata_ds4_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1);
+    if (req != nullptr) {
+        if (v70) strata_ds4_launch(publish_v70_kernel, 1, 1, 0, s, req, T, seq, na0, na1);
+        else strata_ds4_launch(publish_kernel, 1, 1, 0, s, req, T, seq, na0, na1);
+    }
 }
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s) {
 #if defined(STRATA_METAL)
