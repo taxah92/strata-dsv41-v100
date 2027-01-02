@@ -222,7 +222,41 @@ Drafts: 170 of 308 kept over 76 rounds (2.2 per round, 3.3 tokens per round); de
 
 `~/dsv41-router` (BF16 router build; GPU test log `/tmp/router-bf16-gpu-test.log`), `~/dsv41-bench` (`dense_bench.txt`, `dense_bench.json`), `~/dsv41-winprof` (dev build with the window profiler), `~/dsv41-prof` (profile runs: `engine.log`, `prompt.txt`, responses), `~/dsv41-nsys` (unfinished `prof.qdstrm` — the session was killed before the report was written).
 
-### 5.6 Next window (≈5 min, prod stopped)
+### 5.6 Completed Window on `IQ1_M` (2027-01-02, 2×V100, HBM2 999 MHz, `--decode-graphs on`, ECC `0/0`)
 
-1. `nsys profile --trace=cuda --duration=120` on the prod path with CUDA Graphs on, one 250-token request: per-kernel share of a verify window and the cost of the DSpark draft phase. `--duration` makes the session finalize the report on its own (a signal to `nsys` left only a `.qdstrm`).
-2. A/B `--prefill-chunk 4096` vs `8192` on the same 14.7K prompt.
+Prod switched to `GSQ-RCO-IQ1_M` (1.75 bpw, `2377 + 1044 = 3421` hot VRAM experts + ~980 recent LRU slots; expert tensor mix: `IQ1_S=90`, `IQ2_XXS=19`, `IQ1_M=6`, `IQ2_S=4`, `IQ2_XS=1`, **zero `Q1_0`**; all 40 routers `BF16`; all 244 dense projections `Q5_K`).
+
+#### 1. A/B `--prefill-chunk 8192` vs `4096` (14,759 tokens, cold KV, 2 runs each)
+- `--prefill-chunk 8192`: `18,395 ms` (**802.3 tok/s**) / `17,202 ms` (**858.0 tok/s**), free VRAM after 14.7K `458 / 476 MiB`.
+- `--prefill-chunk 4096`: `20,349 ms` (**725.3 tok/s**) / `18,810 ms` (**784.6 tok/s**), free VRAM `484 / 486 MiB`.
+- **Verdict:** `8192` wins by **+9.4% to +10.6%**; keep `--prefill-chunk 8192`.
+
+#### 2. Per-node CUDA Graphs decode profile (`nsys --cuda-graph-trace=node`, 256 tok, 67 verify rounds, `6,370.4 ms` wall, `40.49 tok/s`)
+Captured via `nsys launch/start/stop` into `~/dsv41-nsys/iq1m_decode_graphs.qdstrm` and decoded directly from the LZ4 CUPTI stream (Ubuntu's 2023.4 `QdstrmImporter` aborts on out-of-order `cudaEventQuery` `ReturnValue=600` CPU API events). Union(GPU0, GPU1) busy = **95.5%** (both-GPU idle gap only `289.5 ms` = `4.5%` — CUDA Graphs eliminated host launch overhead).
+
+| Category (sum GPU0+GPU1, compute streams) | ms | % kernels | % wall (`6,370 ms`) | Key kernels / notes |
+|---|---:|---:|---:|---|
+| **`mx_wait_kernel` (CPU-lane stall)** | **1,960.6** | **36.0%** | **30.8%** | `2,878` calls: `p50=374 µs`, `p75=830 µs`, `p90=1.63 ms`, `565` calls `>= 1 ms` |
+| **MoE GPU experts + `mx_combine`** | **1,370.2** | **25.2%** | **21.5%** | `gate_up<IQ1_S,6>` `419 ms`, `mx_combine` `263 ms`, `down<IQ2_XXS,6>` `139 ms`, `down<IQ1_S,6>` `127 ms`, `publish+group+route_pub` `221 ms`, `down<IQ2_S/IQ1_M>` `70 ms` |
+| **`Q5_K` dense (`attn_q_b`/`wo`/`shexp`/`lm_head`)** | **674.8** | **12.4%** | **10.6%** | `mv_q5k_pair<6,2,4>` `392.5 ms`, `mv_q5k_sub8<6,40,6>` `195.8 ms`, `T=4` `79.7 ms` |
+| **Attention + Indexer + RoPE + KV** | **670.9** | **12.3%** | **10.5%** | `attnsplit::attn_part<4,40>` `499.9 ms`, `attn_merge` `55.1 ms`, `index_score` `39.5 ms` |
+| **Norms / mHC / SwiGLU / finish / misc** | **346.2** | **6.4%** | **5.4%** | `hc_mix_split` `143.9 ms`, `finish` `46.3 ms`, `hc_pre_norm` `36.5 ms` |
+| **DSpark draft (`bf16_mv_sm` + `mx_*`)** | **238.0** | **4.4%** | **3.7%** | `bf16_mv_sm` `179.4 ms`, `mx_gate_up`/`mx_down` only **`58.7 ms` (`0.9%` wall)** |
+| **`Q8_0`/`Q8_K` quant & dense** | **139.8** | **2.6%** | **2.2%** | `q8_mv_sm` `56.9 ms`, `q8_quant_multi` `54.6 ms` |
+| **Router (`gemv_bf16_kernel`)** | **43.4** | **0.8%** | **0.7%** | Already optimal |
+| *(Async H2D `cudaMemcpy`, copy streams 26–29)* | *(4,385.9)* | — | *(34.9 GB)* | *~5.5 GB/s continuous `DS4_RECENT` + `expert-cache` H2D traffic* |
+
+#### 3. 4-arm `DS4_RECENT` / `--expert-cache` A/B sweep on `IQ1_M` (12.7K C++ + 8.2K Ru+Python OOD, 256 tok each)
+
+| Arm (`IQ1_M`, `--decode-graphs on`) | Static VRAM experts | C++ 12.7K prefill | C++ 256 decode | OOD 8.2K prefill | OOD 256 decode | CPU lane |
+|---|---:|---:|---:|---:|---:|---:|
+| **`A1_base_r32` (prod default: `DS4_RECENT=32`)** | `3,421` (`+980` LRU) | `568.2 tok/s` | **`42.20 tok/s`** | `511.4 tok/s` | `35.96 tok/s` | **0.8% / 1.0%** |
+| `A2_throt_r16` (`RECENT=16, FILLS=1, NEED=4, WIN=16`) | `3,762` | `586.8 tok/s` | `38.82 tok/s` | `511.6 tok/s` | `32.78 tok/s` | 0.9% / 1.2% |
+| `A3_r0_cache_on` (`DS4_RECENT=0`, cache ON) | `4,402` | `601.7 tok/s` | `37.79 tok/s` | `513.1 tok/s` | **`37.08 tok/s`** | 1.5% / 1.7% |
+| `A4_r0_cache_off` (`DS4_RECENT=0`, `--no-expert-cache`) | `4,442` | **`624.6 tok/s`** | `40.83 tok/s` | **`548.0 tok/s`** | `35.54 tok/s` | 1.5% / 1.8% |
+
+#### Updated Decode Priorities After `nsys` (`IQ1_M`)
+- Keep `DS4_RECENT=32` (prod default): it halves CPU-lane misses (`1.5–1.8% → 0.8–1.0%`) and wins C++ decode; throttling/disabling hurts decode.
+- **Step 3.3 (`MXFP4` DSpark draft) dropped:** only `58.7 ms` (`0.9%` wall).
+- **Next #1 — Step 2.2 (`Q5_K` Volta `mma.m8n8k4` TC + grouped `wo_a[0..7]`):** `674.8 ms` (`10.6%` wall, ~90% at `T=6`, ~70% strictly on the critical path outside `mx_wait_kernel`).
+- **Next #2 — Step 3.1 (MoE Volta TC decode for `IQ1_S`/`IQ2_XXS`/`IQ1_M` + `mx_combine_kernel`):** `down` (`382 ms`) + `mx_combine` (`263 ms`) = **`645 ms` strictly on the critical path** (after `mx_wait_kernel`), plus `gate_up<IQ1_S,6>` (`419 ms`) on non-stalled layers. Note: `Q1_0` is absent in `IQ1_M`.
