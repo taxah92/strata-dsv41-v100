@@ -154,6 +154,10 @@ int default_fat_rows();
 int pf_exp_v70_mode();
 /// Test hook: -1 the default, 0 off (the WMMA tiles), 1 on.
 void pf_v70_force(int mode);
+/// Volta (sm_70) mma.m8n8k4 Q5_K dense kernel (ds4_q5k_volta_tc.cuh): 0 off, 1 on (T>=1), 2 on (T>=2).
+int q5k_v70_mode();
+/// Test hook: -1 default/env, 0 off (legacy dp4a), 1 on (T>=1), 2 on (T>=2).
+void q5k_v70_force(int mode);
 /// Whether the Volta tiles take a type (gate / up or down).
 bool pf_exp_v70_ok(int type);
 /// Whether the Volta tiles take the busy experts too (DS4_FAT_ROWS rows or more) instead of the caller's FP16 GEMMs.

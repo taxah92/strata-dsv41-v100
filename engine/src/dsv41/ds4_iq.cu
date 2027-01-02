@@ -3437,7 +3437,8 @@ void dn_ne(const Args& a, int groups, int ne, cudaStream_t s) {
     else launch_dn<T, 16>(a, groups, s);
 }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
-#include "ds4_pf_v70.cuh"   // the Volta mma.m8n8k4 expert prefill tiles (step 3.2 of docs/PLAN-VOLTA.md)
+#include "ds4_pf_v70.cuh"      // the Volta mma.m8n8k4 expert prefill tiles (step 3.2 of docs/PLAN-VOLTA.md)
+#include "ds4_q5k_volta_tc.cuh" // the Volta mma.m8n8k4 Q5_K dense kernel (step 2.2 of docs/PLAN-VOLTA.md)
 #endif
 
 template <int T, bool GU>
@@ -3562,6 +3563,9 @@ static bool dq_q5k_old() {
 template <int T>
 void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
     if constexpr (T == kQ5_K) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+        if (!dq_q5k_old() && q5kv70::dispatch(J, nj, max_n, max_c, s)) return;
+#endif
         if (!dq_q5k_old()) {
             bool aligned16 = true;
             bool all_mul4 = true;
@@ -4689,6 +4693,20 @@ int pf_exp_v70_mode() {
     return mode;
 }
 void pf_v70_force(int mode) { g_pf_v70_forced.store(mode, std::memory_order_relaxed); }
+int q5k_v70_mode() {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    return q5kv70::mode();
+#else
+    return 0;
+#endif
+}
+void q5k_v70_force(int mode) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_METAL)
+    q5kv70::g_q5k_v70_forced.store(mode, std::memory_order_relaxed);
+#else
+    (void) mode;
+#endif
+}
 bool pf_exp_v70_ok(int type) { return type == kQ1_0 || type == kIQ1_S; }
 bool pf_exp_v70_fat() {
     static const bool on = [] {

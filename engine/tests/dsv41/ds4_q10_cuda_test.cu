@@ -599,7 +599,8 @@ void test_cuda_q5k_and_wmma() {
         }
     CHECK(dq_err < 1e-4, "CUDA Q5_K dequant_rows(F16) max_err=%g", dq_err);
 
-    // Q5_K mv: NC=6 vs FP64 ref AND NC=1 bit-exact match with col 0 of NC=6!
+    // Q5_K mv: NC=6 vs FP64 ref AND NC=1 bit-exact match with col 0 of NC=6 (legacy dp4a path; TC path verified in test_q5k_v70_tc).
+    iq::q5k_v70_force(0);
     gg::act_q8k(d_x, T, K, d_xq, d_xd, 0);
     iq::MvJob j6{};
     j6.w = d_w; j6.ld = ld; j6.type = iq::kQ5_K; j6.k = K; j6.n = N; j6.ncol = T;
@@ -633,6 +634,7 @@ void test_cuda_q5k_and_wmma() {
     }
     CHECK(mv6_err < 1e-3, "CUDA Q5_K mv(NC=6) max_err=%g", mv6_err);
     CHECK(bit_diffs == 0, "CUDA Q5_K mv NC=1 vs NC=6 bit_diffs=%d", bit_diffs);
+    iq::q5k_v70_force(-1);
 
     // 2. Cleanroom WMMA FP16->FP32 GEMM (sm_70+) or Pascal (sm_6x) safe rejection + f16_to_f32 check
 #if !defined(STRATA_USE_HIP)
@@ -1907,13 +1909,244 @@ void bench_sparse_attn_v70() {
     cudaFree(d_sink);
 }
 
+// Step 2.2: Volta (sm_70) mma.m8n8k4 Q5_K dense kernel parity (single + grouped wo_a[0..7] + segmented shexp +
+// odd nblk = 5/9 + bias/alpha + bit-exact across T=1..16) and 7-shape 1214 microbenchmark.
+void test_q5k_v70_tc() {
+    namespace iq = strata::ds4::gguf::iq;
+    namespace gg = strata::ds4::gguf;
+
+    struct Case {
+        const char* name;
+        int k, n, nj;
+        bool use_bias;
+        float alpha;
+    };
+    const Case cases[] = {
+        {"odd_edge", 1280, 131, 1, true, 0.75f},          // nblk=5 (odd), non-mul-16 N, bias+alpha
+        {"shexp_dn_small", 2304, 145, 1, false, 1.0f},    // nblk=9 (odd), non-mul-16 N
+        {"wo_a_8grp", 4096, 64, 8, false, 1.0f},          // 8 grouped jobs (like wo_a[0..7])
+        {"shexp_gu_2seg", 5120, 96, 2, true, 1.25f},      // 2 segmented jobs sharing x (like s1+s3)
+        {"wo_b_small", 8192, 80, 1, false, 1.0f},         // nblk=32
+    };
+    const int ts[] = {1, 2, 4, 6, 8, 9, 12, 16};
+
+    std::mt19937 rng(20270102);
+    std::uniform_int_distribution<int> bdist(0, 255);
+    std::uniform_real_distribution<float> fdist(-1.0f, 1.0f);
+
+    double worst_rel = 0.0;
+    int total_bit_diffs_t = 0;
+
+    for (const Case& cs : cases) {
+        const size_t rb = (size_t) (cs.k / 256) * 176u;
+        const size_t ld = (rb + 15u) & ~15u;
+        const int max_t = 16;
+
+        std::vector<uint8_t> h_w((size_t) cs.nj * (size_t) cs.n * ld, 0);
+        for (int j = 0; j < cs.nj; ++j)
+            for (int r = 0; r < cs.n; ++r)
+                for (int b = 0; b < cs.k / 256; ++b) {
+                    uint8_t* p = h_w.data() + ((size_t) j * cs.n + r) * ld + (size_t) b * 176u;
+                    const uint16_t d = strata::kernels::f16_from_f32(fdist(rng) * 0.05f);
+                    const uint16_t dm = strata::kernels::f16_from_f32(std::abs(fdist(rng)) * 0.02f);
+                    std::memcpy(p, &d, 2);
+                    std::memcpy(p + 2, &dm, 2);
+                    for (int i = 4; i < 176; ++i) p[i] = (uint8_t) bdist(rng);
+                }
+        std::vector<float> h_x((size_t) cs.nj * (size_t) max_t * (size_t) cs.k);
+        for (float& v : h_x) v = fdist(rng);
+        std::vector<float> h_bias((size_t) cs.nj * (size_t) cs.n);
+        for (float& v : h_bias) v = fdist(rng) * 0.1f;
+
+        uint8_t* d_w = nullptr;
+        float *d_x = nullptr, *d_bias = nullptr, *d_y_ref = nullptr, *d_y_v70 = nullptr, *d_y_t1 = nullptr;
+        int8_t* d_xq = nullptr;
+        float* d_xd = nullptr;
+        const size_t y_stride = (size_t) cs.nj * (size_t) cs.n;
+        CK(cudaMalloc(&d_w, h_w.size()));
+        CK(cudaMalloc(&d_x, h_x.size() * 4));
+        CK(cudaMalloc(&d_xq, (size_t) cs.nj * (size_t) max_t * (size_t) cs.k));
+        CK(cudaMalloc(&d_xd, (size_t) cs.nj * (size_t) max_t * (size_t) (cs.k / 32) * 4));
+        CK(cudaMalloc(&d_bias, h_bias.size() * 4));
+        CK(cudaMalloc(&d_y_ref, (size_t) max_t * y_stride * 4));
+        CK(cudaMalloc(&d_y_v70, (size_t) max_t * y_stride * 4));
+        CK(cudaMalloc(&d_y_t1, y_stride * 4));
+
+        CK(cudaMemcpy(d_w, h_w.data(), h_w.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_x, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_bias, h_bias.data(), h_bias.size() * 4, cudaMemcpyHostToDevice));
+        for (int j = 0; j < cs.nj; ++j) {
+            const size_t x_off = (size_t) j * (size_t) max_t * (size_t) cs.k;
+            gg::act_q8k(d_x + x_off, max_t, cs.k, d_xq + x_off, d_xd + x_off / 32, 0);
+        }
+
+        auto make_jobs = [&](int T, float* yptr) {
+            std::vector<iq::MvJob> jobs((size_t) cs.nj);
+            for (int j = 0; j < cs.nj; ++j) {
+                iq::MvJob jb{};
+                jb.w = d_w + (size_t) j * (size_t) cs.n * ld;
+                jb.ld = ld;
+                jb.type = iq::kQ5_K;
+                jb.k = cs.k;
+                jb.n = cs.n;
+                jb.ncol = T;
+                const size_t x_off = (size_t) j * (size_t) max_t * (size_t) cs.k;
+                jb.xq = d_xq + x_off;
+                jb.xd = d_xd + x_off / 32;
+                jb.y = yptr + (size_t) j * (size_t) cs.n;
+                jb.ycs = y_stride;
+                jb.bias = cs.use_bias ? (d_bias + (size_t) j * (size_t) cs.n) : nullptr;
+                jb.alpha = cs.alpha;
+                jobs[(size_t) j] = jb;
+            }
+            return jobs;
+        };
+
+        // Capture T=1 v70 output for cross-T bitwise invariance check (col 0 of every T must match T=1 bit-for-bit!).
+        iq::q5k_v70_force(2);
+        auto j1 = make_jobs(1, d_y_t1);
+        CHECK(iq::mv(j1.data(), cs.nj, 0), "q5k_v70 T=1 %s failed", cs.name);
+        std::vector<float> h_t1(y_stride);
+        CK(cudaMemcpy(h_t1.data(), d_y_t1, y_stride * 4, cudaMemcpyDeviceToHost));
+
+        for (int T : ts) {
+            auto jr = make_jobs(T, d_y_ref);
+            auto jv = make_jobs(T, d_y_v70);
+            iq::q5k_v70_force(0);
+            CHECK(iq::mv(jr.data(), cs.nj, 0), "q5k_ref T=%d %s failed", T, cs.name);
+            iq::q5k_v70_force(2);
+            CHECK(iq::mv(jv.data(), cs.nj, 0), "q5k_v70 T=%d %s failed", T, cs.name);
+
+            std::vector<float> h_ref((size_t) T * y_stride), h_v70((size_t) T * y_stride);
+            CK(cudaMemcpy(h_ref.data(), d_y_ref, h_ref.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(h_v70.data(), d_y_v70, h_v70.size() * 4, cudaMemcpyDeviceToHost));
+
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < h_ref.size(); ++i) {
+                const double d = (double) h_v70[i] - (double) h_ref[i];
+                num += d * d;
+                den += (double) h_ref[i] * (double) h_ref[i];
+            }
+            const double rel = std::sqrt(num / std::max(den, 1e-30));
+            worst_rel = std::max(worst_rel, rel);
+            CHECK(rel < 1e-6, "q5k_v70 %s T=%d rel_l2=%.3e (>= 1e-6)", cs.name, T, rel);
+
+            int bdiffs = 0;
+            for (size_t i = 0; i < y_stride; ++i)
+                if (std::memcmp(&h_v70[i], &h_t1[i], 4) != 0) ++bdiffs;
+            total_bit_diffs_t += bdiffs;
+            CHECK(bdiffs == 0, "q5k_v70 %s T=%d vs T=1 col0 bit_diffs=%d", cs.name, T, bdiffs);
+        }
+
+        cudaFree(d_w); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_xd);
+        cudaFree(d_bias); cudaFree(d_y_ref); cudaFree(d_y_v70); cudaFree(d_y_t1);
+    }
+    iq::q5k_v70_force(-1);
+    std::printf("  [PASS] Q5_K Volta mma.m8n8k4 TC: 5 shapes x 8 T (1..16) worst rel_l2=%.3e, cross-T bit_diffs=%d\n",
+                worst_rel, total_bit_diffs_t);
+}
+
+void bench_q5k_v70_1214() {
+    namespace iq = strata::ds4::gguf::iq;
+    namespace gg = strata::ds4::gguf;
+
+    struct Shape {
+        const char* name;
+        int k, n, nj;
+    };
+    const Shape shapes[] = {
+        {"attn_q_b  1280x32768", 1280, 32768, 1},
+        {"wo_a    8x4096x1024 ", 4096, 1024, 8},
+        {"wo_b      8192x5120 ", 8192, 5120, 1},
+        {"shexp_gu 2x5120x2304", 5120, 2304, 2},
+        {"shexp_dn  2304x5120 ", 2304, 5120, 1},
+        {"lm_head  5120x129280", 5120, 129280, 1},
+        {"engram_kv 6144x25600", 6144, 25600, 1},
+    };
+    const int ts[] = {1, 2, 4, 6, 8, 16};
+    std::printf("\n=== Q5_K Volta TC vs legacy dp4a microbenchmark (DeepSeek-1214 shapes) ===\n");
+    std::printf("%-21s | %2s | %9s | %9s | %7s | %7s\n", "shape", "T", "dp4a ms", "v70TC ms", "speedup", "v70 GB/s");
+    std::printf("------------------------------------------------------------------------\n");
+
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+
+    for (const Shape& sh : shapes) {
+        const size_t rb = (size_t) (sh.k / 256) * 176u;
+        const size_t ld = (rb + 15u) & ~15u;
+        const size_t wbytes = (size_t) sh.nj * (size_t) sh.n * ld;
+        const size_t y_stride = (size_t) sh.nj * (size_t) sh.n;
+        const int max_t = 16;
+
+        uint8_t* d_w = nullptr;
+        float *d_x = nullptr, *d_y = nullptr, *d_xd = nullptr;
+        int8_t* d_xq = nullptr;
+        CK(cudaMalloc(&d_w, wbytes));
+        CK(cudaMemset(d_w, 0x35, wbytes));
+        CK(cudaMalloc(&d_x, (size_t) sh.nj * (size_t) max_t * (size_t) sh.k * 4));
+        CK(cudaMemset(d_x, 0, (size_t) sh.nj * (size_t) max_t * (size_t) sh.k * 4));
+        CK(cudaMalloc(&d_xq, (size_t) sh.nj * (size_t) max_t * (size_t) sh.k));
+        CK(cudaMalloc(&d_xd, (size_t) sh.nj * (size_t) max_t * (size_t) (sh.k / 32) * 4));
+        CK(cudaMalloc(&d_y, (size_t) max_t * y_stride * 4));
+        for (int j = 0; j < sh.nj; ++j) {
+            const size_t x_off = (size_t) j * (size_t) max_t * (size_t) sh.k;
+            gg::act_q8k(d_x + x_off, max_t, sh.k, d_xq + x_off, d_xd + x_off / 32, 0);
+        }
+
+        for (int T : ts) {
+            std::vector<iq::MvJob> jobs((size_t) sh.nj);
+            for (int j = 0; j < sh.nj; ++j) {
+                iq::MvJob jb{};
+                jb.w = d_w + (size_t) j * (size_t) sh.n * ld;
+                jb.ld = ld;
+                jb.type = iq::kQ5_K;
+                jb.k = sh.k;
+                jb.n = sh.n;
+                jb.ncol = T;
+                const size_t x_off = (size_t) j * (size_t) max_t * (size_t) sh.k;
+                jb.xq = d_xq + x_off;
+                jb.xd = d_xd + x_off / 32;
+                jb.y = d_y + (size_t) j * (size_t) sh.n;
+                jb.ycs = y_stride;
+                jobs[(size_t) j] = jb;
+            }
+            const int iters = (sh.n >= 100000) ? 30 : 120;
+            auto measure = [&](int mode) {
+                iq::q5k_v70_force(mode);
+                for (int i = 0; i < 10; ++i) iq::mv(jobs.data(), sh.nj, 0);
+                CK(cudaDeviceSynchronize());
+                CK(cudaEventRecord(e0, 0));
+                for (int i = 0; i < iters; ++i) iq::mv(jobs.data(), sh.nj, 0);
+                CK(cudaEventRecord(e1, 0));
+                CK(cudaEventSynchronize(e1));
+                float ms = 0.0f;
+                CK(cudaEventElapsedTime(&ms, e0, e1));
+                return ms / (float) iters;
+            };
+            const float ms_old = measure(0);
+            const float ms_new = measure(2);
+            const double gbps = ((double) wbytes / 1e9) / (ms_new / 1e3);
+            std::printf("%-21s | %2d | %9.4f | %9.4f | %6.2fx | %7.1f\n",
+                        sh.name, T, ms_old, ms_new, ms_old / ms_new, gbps);
+        }
+        cudaFree(d_w); cudaFree(d_x); cudaFree(d_xq); cudaFree(d_xd); cudaFree(d_y);
+    }
+    iq::q5k_v70_force(-1);
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool do_bench = false, only_attn = false, quick = false, rc = false;
+    bool do_bench = false, only_attn = false, only_q5k = false, quick = false, rc = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
-        else if (std::strcmp(argv[i], "--only") == 0 && i + 1 < argc && std::strcmp(argv[i + 1], "attn") == 0) only_attn = true;   // (the sanitizer runs)
+        else if (std::strcmp(argv[i], "--only") == 0 && i + 1 < argc) {
+            if (std::strcmp(argv[i + 1], "attn") == 0) only_attn = true;
+            else if (std::strcmp(argv[i + 1], "q5k") == 0) only_q5k = true;
+        }
         else if (std::strcmp(argv[i], "--quick") == 0) quick = true;
         else if (std::strcmp(argv[i], "--rc") == 0) rc = true;
     }
@@ -1922,6 +2155,17 @@ int main(int argc, char** argv) {
         std::printf("SKIPPED: no CUDA device found\n");
         return 77;
     }
+    if (only_q5k) {
+        std::printf("Running Q5_K Volta TC tests...\n");
+        test_q5k_v70_tc();
+        if (g_failures > 0) {
+            std::fprintf(stderr, "FAILED: %d failure(s)\n", g_failures);
+            return 1;
+        }
+        std::printf("ALL Q5_K Volta TC CHECKS PASSED!\n");
+        if (do_bench) bench_q5k_v70_1214();
+        return 0;
+    }
     std::printf("Running strata-dsv41 GPU Q1_0 + Q5_K + WMMA + 3-format Engram tests...\n");
     if (!only_attn) {
         // (the set tests drive the GEMM tiles at every row count: without this the light kernels take the experts of 16 rows or fewer)
@@ -1929,6 +2173,7 @@ int main(int argc, char** argv) {
         test_cuda_q10();
         test_cuda_engram_3formats();
         test_cuda_q5k_and_wmma();
+        test_q5k_v70_tc();
         test_cuda_iq1s_iq1m_q6k();
         test_pf_v70_set();
         test_router_bf16();
@@ -1943,6 +2188,7 @@ int main(int argc, char** argv) {
     if (do_bench) {
         if (!only_attn) {
             bench_q10_1214();
+            bench_q5k_v70_1214();
             bench_pf_v70();
         }
         bench_sparse_attn_v70();

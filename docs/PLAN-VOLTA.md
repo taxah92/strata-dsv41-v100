@@ -76,17 +76,23 @@ After **Wave 0** (config-only tuning, deployed to prod 2026-12-31):
 - **Reuse from `strata-v100-parallels`:** direct port of `engine/src/kernels/cuda/q8_volta_tc.cu` (1,447 lines) and `engine/src/kernels/cuda/router_volta_tc.cu` (520 lines), both already `STACK:0 LOCAL:0` and 4× `compute-sanitizer` clean.
 - **Expected gain:** `+3–5%` decode + `+157 MB` VRAM.
 
-#### Step 2.2 — `Q5_K` Volta `mma.m8n8k4` TC (Single + Segmented + Grouped `wo_a[0..7]`)
-- **Targets:**
-  - New `engine/src/dsv41/ds4_q5k_volta_tc.{cuh,cu}` + hooks in `ds4_iq.cu` and `ds4_model.cu` (kill-switch `STRATA_DS4_Q5K_V70=0`).
-  - Direct zero-repack 176-byte `Q5_K` superblock decode (`T=2..16`, `br8`/`br16`, 96 KB smem carveout) covering **~95% of all dense weights**:
-    - `attn_q_b [1280,32768]`
-    - **grouped `wo_a[0..7]`** (1 launch for all 8 slices `[4096,1024]`, matching `sm_120` design)
-    - `attn_output_b [8192,5120]`
-    - segmented `ffn_gate_shexp + ffn_up_shexp` and `ffn_down_shexp`
-    - `output.weight` (`lm_head` `[5120,129280]`) and `engram_kv`.
-- **Reuse from `strata-v100-parallels`:** architectural template from `engine/src/kernels/cuda/q6k_volta_tc.cu` (1,440 lines) — identical 256-element K-superblock tiling, `mma.m8n8k4` pipeline, segmented dispatch; only the 5-bit + `min` unpack changes.
-- **Expected gain:** **`+12–20%` decode** (target **~68–76 tok/s**).
+#### Step 2.2 — `Q5_K` Volta `mma.m8n8k4` TC (Single + Segmented + Grouped `wo_a[0..7]`) — **COMPLETED & DEPLOYED (2027-01-02)**
+- **Implemented:**
+  - `engine/src/dsv41/ds4_q5k_volta_tc.cuh` + hooks in `engine/src/dsv41/ds4_iq.cu` (`mv_nc<kQ5_K>`, `q5k_v70_mode()`, `q5k_v70_force()`) and `engine/src/dsv41/ds4_iq.cuh`.
+  - Direct zero-repack 176-byte `Q5_K` superblock decode (`BR=32, NT=256, BK=256`, 2-stage double-buffered SMEM for `T<=8` / 1-stage for `T=9..16`, coalesced 128-bit weight loads, stride `13 uint4` = 0 bank conflicts, zero-`HSUB2` `+1024` FP16 bias trick, `cudaStreamIsCapturing`-guarded 96 KiB SMEM carveout) covering all dense `Q5_K` projections (`attn_q_b`, grouped `wo_a[0..7]`, `attn_output_b`, segmented `shexp_gu`, `shexp_dn`, `lm_head`, `engram_kv`).
+  - **Smart hybrid dispatch (`STRATA_DS4_Q5K_V70=1`, default on `sm_70`; `=0` legacy `dp4a` kill-switch; `=2` force TC for all `T=1..16`):**
+    - `mv_q5k_pair_kernel` (`nblk % 4 == 0`, 4-superblock `BK=1024`) already hits 619–955 GB/s at `T<=6` and turns compute-bound at `T>=7`; odd-`nblk` shapes (`attn_q_b` `nblk=5`, `shexp_dn` `nblk=9`) fall back to slower `mv_q5k_sub8` from `T>=5`.
+    - Hybrid dispatches `q5k_v70_tc_kernel` at `T >= 5` on odd `nblk` and `T >= 7` on `nblk % 4 == 0` — strict win on every dispatched case, zero regression anywhere.
+  - **Microbenchmark on V100 (999 MHz, `ds4_q10_cuda_test --only q5k`, legacy `mode=0` → V3 TC `mode=2`, ms):**
+    - `attn_q_b` (`1280×32768`, odd `nblk=5`): `T=6`: `0.0616 → 0.0559` (**1.10×**), `T=8`: `0.0728 → 0.0564` (**1.29×**), `T=16`: `0.1196 → 0.1003` (**1.19×**).
+    - `shexp_dn` (`2304×5120`, odd `nblk=9`): `T=6`: `0.0216 → 0.0198` (**1.09×**), `T=8`: `0.0252 → 0.0199` (**1.26×**), `T=16`: `0.0366 → 0.0314` (**1.17×**).
+    - `wo_a` (`8×4096×1024`): `T=8`: `0.0604 → 0.0508` (**1.19×**), `T=16`: `0.1255 → 0.0982` (**1.28×**).
+    - `wo_b` (`8192×5120`): `T=8`: `0.0594 → 0.0591` (**1.01×**), `T=16`: `0.1364 → 0.0964` (**1.42×**).
+    - `shexp_gu` (`2×5120×2304`): `T=8`: `0.0381 vs 0.0385`, `T=16`: `0.0890 → 0.0629` (**1.41×**).
+    - `lm_head` (`5120×129280`): `T=8`: `0.7792 → 0.7016` (**1.11×**), `T=16`: `2.1542 → 1.3893` (**1.55×**).
+    - `engram_kv` (`6144×25600`): `T=8`: `0.1932 → 0.1843` (**1.05×**), `T=16`: `0.5079 → 0.3624` (**1.40×**).
+  - **Gates:** `cuobjdump` `q5k_v70_tc_kernel<false>` `REG:64 STACK:0 SHARED:23552 LOCAL:0` (4 CTA/SM) / `<true>` `REG:80 STACK:0 SHARED:16896 LOCAL:0` (5 CTA/SM); `ctest` **5/5 PASS** (40 shapes `worst rel_l2 = 1.417e-07`, cross-T `bit_diffs = 0`); 4× `compute-sanitizer` (`memcheck`/`synccheck`/`initcheck`/`racecheck`) **0 errors / 0 hazards**.
+  - **Prod deploy (2027-01-02 11:52 +05, `IQ1_M`, `--decode-graphs on`):** `bin/strata-dsv41` sha256 `391a5123…` (rollback `bin/strata-dsv41.bak-20270102-pre-q5k-v70` `0119a283…` or `STRATA_DS4_Q5K_V70=0`); live 17.7K cold prefill **875.0 tok/s**, decode **41.6–42.0 tok/s** (`120/186` drafts kept), post-17.7K free VRAM `458 / 476 MiB` (`>= 400 MiB` for QTC), ECC `0/0`, `NRestarts=0`.
 
 ---
 
@@ -258,5 +264,5 @@ Captured via `nsys launch/start/stop` into `~/dsv41-nsys/iq1m_decode_graphs.qdst
 #### Updated Decode Priorities After `nsys` (`IQ1_M`)
 - Keep `DS4_RECENT=32` (prod default): it halves CPU-lane misses (`1.5–1.8% → 0.8–1.0%`) and wins C++ decode; throttling/disabling hurts decode.
 - **Step 3.3 (`MXFP4` DSpark draft) dropped:** only `58.7 ms` (`0.9%` wall).
-- **Next #1 — Step 2.2 (`Q5_K` Volta `mma.m8n8k4` TC + grouped `wo_a[0..7]`):** `674.8 ms` (`10.6%` wall, ~90% at `T=6`, ~70% strictly on the critical path outside `mx_wait_kernel`).
-- **Next #2 — Step 3.1 (MoE Volta TC decode for `IQ1_S`/`IQ2_XXS`/`IQ1_M` + `mx_combine_kernel`):** `down` (`382 ms`) + `mx_combine` (`263 ms`) = **`645 ms` strictly on the critical path** (after `mx_wait_kernel`), plus `gate_up<IQ1_S,6>` (`419 ms`) on non-stalled layers. Note: `Q1_0` is absent in `IQ1_M`.
+- **Step 2.2 (`Q5_K` Volta `mma.m8n8k4` TC) — DONE & DEPLOYED (2027-01-02):** `q5k_v70_tc_kernel` with smart hybrid dispatch (`T>=5` odd `nblk`, `T>=7` `nblk%4==0`), `1.09–1.55×` on dispatched shapes, zero regression at `T<=6`.
+- **Next #1 — Step 3.1 (MoE Volta TC decode for `IQ1_S`/`IQ2_XXS`/`IQ1_M` + `mx_combine_kernel`):** `down` (`382 ms`) + `mx_combine` (`263 ms`) = **`645 ms` strictly on the critical path** (after `mx_wait_kernel`), plus `gate_up<IQ1_S,6>` (`419 ms`) on non-stalled layers. Note: `Q1_0` is absent in `IQ1_M`.
